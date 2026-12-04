@@ -246,7 +246,8 @@ impl App {
         dialog.on_confirmed(|| with_app(App::confirm_cleanup));
         dialog.on_selection_changed(|| with_app(App::refresh_cleanup_selection));
         dialog.on_dismissed(|| with_app(|app| app.dismiss_cleanup_dialog(true)));
-        dialog.on_cancel_run(|| dispatch(AppCommand::CancelJob));
+        // 확인 창의 Cancel은 이 정리만 멈춘다. 다른 저장소의 작업은 메인 창 Cancel로 멈춘다.
+        dialog.on_cancel_run(|| with_app(App::cancel_cleanup));
         dialog.window().on_close_requested(|| {
             with_app(|app| app.dismiss_cleanup_dialog(false));
             CloseRequestResponse::HideWindow
@@ -262,9 +263,8 @@ impl App {
         let discarded = self.pending.borrow_mut().take();
         if discarded.is_some() {
             log::info!("cleanup cancelled before execution");
-            self.refresh_busy();
-            self.schedule_registration();
-            self.resume_maintenance();
+            self.end_cleanup_flow();
+            self.after_background_work();
         }
         if hide {
             hide_and_release(|app| &app.cleanup_dialog);

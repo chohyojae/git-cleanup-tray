@@ -10,10 +10,13 @@ import { ActionButton, MutedText } from "components/style.slint";
 export component RepositoryRow inherits Rectangle {
     // 표시할 저장소 정보.
     in property <RepositoryRowData> data;
-    // 작업 실행 중에는 변경 작업 버튼을 비활성화한다.
-    in property <bool> busy;
-    // 다른 저장소의 Scan 중에는 이 저장소의 Scan을 허용한다.
-    in property <bool> scan-blocked;
+    // 모든 저장소를 다루는 작업(Clean All, Update All 등)이나 취소 대기 중이면 모든 줄의 작업을 막는다.
+    // 다른 저장소의 줄 작업은 이 줄을 막지 않는다. 이 줄의 작업 여부는 `data.busy`로 받는다.
+    in property <bool> locked;
+    // 저장소 목록이나 설정을 저장하는 중이면 목록을 바꾸는 동작(Enable/Disable, Remove)을 막는다.
+    in property <bool> saving;
+    // 다른 정리가 확인 창을 쓰는 중이면 Clean을 막는다. 확인 창은 하나뿐이다.
+    in property <bool> clean-blocked;
 
     // 줄 단위 요청. 어떤 저장소인지는 메인 창이 index로 붙인다.
     callback scan();
@@ -81,22 +84,22 @@ export component RepositoryRow inherits Rectangle {
             }
             ActionButton {
                 text: "Scan";
-                enabled: !root.scan-blocked && !root.data.scan-pending;
+                enabled: !root.locked && !root.data.busy;
                 clicked => { root.scan(); }
             }
             ActionButton {
                 text: "Clean";
-                enabled: !root.busy;
+                enabled: !root.locked && !root.data.busy && !root.clean-blocked;
                 clicked => { root.clean(); }
             }
             ActionButton {
                 text: "Update";
-                enabled: !root.busy;
+                enabled: !root.locked && !root.data.busy;
                 clicked => { root.update(); }
             }
             ActionButton {
                 text: "Details";
-                enabled: !root.busy;
+                enabled: !root.locked && !root.data.busy;
                 clicked => { root.details(); }
             }
             more-button := ActionButton {
@@ -124,13 +127,13 @@ export component RepositoryRow inherits Rectangle {
             ActionButton {
                 text: "Edit…";
                 horizontal-stretch: 1;
-                enabled: !root.busy;
+                enabled: !root.locked && !root.data.busy;
                 clicked => { root.edit(); }
             }
             ActionButton {
                 text: root.data.enabled ? "Disable" : "Enable";
                 horizontal-stretch: 1;
-                enabled: !root.busy;
+                enabled: !root.locked && !root.data.busy && !root.saving;
                 clicked => { root.toggle-enabled(); }
             }
             ActionButton {
@@ -146,7 +149,7 @@ export component RepositoryRow inherits Rectangle {
             ActionButton {
                 text: "Remove";
                 horizontal-stretch: 1;
-                enabled: !root.busy;
+                enabled: !root.locked && !root.data.busy && !root.saving;
                 clicked => { root.remove(); }
             }
         }

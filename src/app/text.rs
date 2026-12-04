@@ -62,6 +62,41 @@ pub fn cleanup_summary(totals: &ResultTotals, cancelled: bool) -> String {
     text
 }
 
+/// 저장소별 queue에서 실행·대기 중인 작업 수. 메인 창 하단 진행 문구를 만든다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RepositoryWork {
+    /// 검사 중인 저장소 수 (Scan, Details, Clean 전 검사).
+    pub scanning: usize,
+    /// fetch·최신화 중인 저장소 수.
+    pub updating: usize,
+    /// 정리 실행 중인 저장소 수.
+    pub cleaning: usize,
+    /// 실행 자리를 기다리는 저장소 수.
+    pub queued: usize,
+    /// 현재 Scan 묶음에서 검사를 마친 저장소 수.
+    pub scanned: usize,
+}
+
+/// 저장소별 queue의 진행 문구 ("2 scanning · 1 updating · 3 queued · 4 scanned").
+///
+/// 0인 항목은 빼고 쓴다. 저장소가 여러 개라 이름 대신 종류별 개수를 보여주고, 저장소별 상태는
+/// 각 줄에 따로 표시한다.
+#[must_use]
+pub fn repository_work_progress(work: &RepositoryWork) -> String {
+    [
+        (work.scanning, "scanning"),
+        (work.updating, "updating"),
+        (work.cleaning, "cleaning"),
+        (work.queued, "queued"),
+        (work.scanned, "scanned"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, label)| format!("{count} {label}"))
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 /// 저장소 줄의 상태 문구 (PLAN 10장: "3 removable / 0 warning", "Clean").
 #[must_use]
 pub fn repository_status(outcome: &SummaryOutcome) -> String {
@@ -193,6 +228,29 @@ mod tests {
             "/opt/repo"
         );
         assert_eq!(abbreviate_path(Path::new("/opt/repo"), None), "/opt/repo");
+    }
+
+    /// 0인 항목을 빼고 종류별 개수를 정해진 순서로 잇는지 확인한다.
+    #[test]
+    fn repository_work_progress_texts() {
+        assert_eq!(repository_work_progress(&RepositoryWork::default()), "");
+        assert_eq!(
+            repository_work_progress(&RepositoryWork {
+                updating: 1,
+                ..RepositoryWork::default()
+            }),
+            "1 updating"
+        );
+        assert_eq!(
+            repository_work_progress(&RepositoryWork {
+                scanning: 2,
+                updating: 1,
+                cleaning: 0,
+                queued: 3,
+                scanned: 4,
+            }),
+            "2 scanning · 1 updating · 3 queued · 4 scanned"
+        );
     }
 
     /// 저장소 상태 문구가 PLAN 10장 예시 형식인지 확인한다.

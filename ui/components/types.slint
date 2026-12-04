@@ -16,8 +16,8 @@ export struct RepositoryRowData {
     activity: string,
     // Scan All / Clean All 대상 여부.
     enabled: bool,
-    // 이 저장소의 Scan이 실행 또는 대기 중이면 중복 요청을 막는다.
-    scan-pending: bool,
+    // 이 저장소에 실행·대기·확인·저장 중인 작업이 있으면 `true`. 이 줄의 작업 버튼을 막는다.
+    busy: bool,
 }
 
 // Clean 확인 창 체크박스 목록의 한 줄 (PLAN 13장).

@@ -7,7 +7,8 @@
 //! 의존하지 않으므로, UI thread로 넘기는 일은 호출자(`app`)가 `deliver` callback에서 한다.
 //!
 //! - 같은 저장소에 두 작업을 동시에 실행하지 않는다.
-//! - 개별 Scan과 Scan All은 저장소별 queue에서 제한된 수만큼 동시에 실행한다.
+//! - 저장소 줄 작업(Scan, Details, Clean, Update)과 Scan All은 저장소별 queue에서 제한된 수만큼
+//!   동시에 실행한다. 한 저장소에는 작업 하나만 둔다.
 //! - Clean All과 Update All도 서로 다른 저장소를 같은 한도 안에서 동시에 처리한다. 한 저장소 안의
 //!   삭제·갱신은 순서대로 한다.
 //! - idle 상태에서는 worker thread를 남겨 두지 않는다 (요청 시 생성, 끝나면 종료).

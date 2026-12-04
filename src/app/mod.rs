@@ -6,19 +6,20 @@
 //! 때만 만들고, 닫으면 instance를 drop해 idle 메모리를 tray 수준으로 되돌린다.
 //!
 //! ```text
-//! Scan       : 저장소별 worker(설정 로드 → Scan) → 완료한 저장소의 요약 갱신
-//! Clean      : worker(Scan) → 확인 dialog(체크한 항목만 남김) → worker(저장소별 동시 Execute + 이력 저장) → 결과 표시
-//! Update     : worker(저장소별 동시 fetch·fast-forward) → 요약 갱신
-//! 목록 변경   : worker(repositories.json 읽기 → 변경 → 저장) → 목록 갱신
+//! 저장소 줄 작업 : 저장소별 queue의 worker(Scan / Details / Clean 전 검사 / Clean 실행 / Update) → 그 줄만 갱신
+//! Clean        : 검사 → 확인 dialog(체크한 항목만 남김) → 실행(저장소별 동시 Execute + 이력 저장) → 결과 표시
+//! 전체 작업     : worker 하나(Clean All, Update All, 주기 작업). 실행 중에는 다른 작업을 받지 않는다
+//! 저장 작업     : worker(repositories.json·config.json 읽기 → 변경 → 저장) → 목록·설정 갱신
 //! ```
 //!
-//! 서로 다른 저장소의 Scan은 제한된 수만큼 동시에 실행한다. 변경 작업과 Clean 확인 중에는
-//! 새 Scan을 받지 않아 검사와 변경이 겹치지 않는다 (PLAN 19장).
+//! 저장소 줄 작업은 서로 다른 저장소끼리 제한된 수만큼 동시에 실행하고, 같은 저장소에는 하나만
+//! 둔다. 그래서 한 저장소를 최신화하는 동안에도 다른 저장소의 버튼은 쓸 수 있다. 전체 작업은
+//! 저장소 줄 작업·저장 작업과 겹치지 않는다 (PLAN 19장).
 
 pub mod commands;
 pub mod maintenance;
 pub mod registration;
-mod scans;
+mod repository_jobs;
 mod schedule;
 pub mod selection;
 pub mod state;
@@ -38,7 +39,7 @@ use crate::error::Result as CleanupResult;
 use crate::git::repository::RepositoryId;
 use crate::jobs::batch::PlanTotals;
 use crate::jobs::cancellation::CancellationToken;
-use crate::jobs::queue::ScanQueue;
+use crate::jobs::queue::RepositoryQueue;
 use crate::jobs::{self, Job};
 use crate::storage::repository_store::RepositoryConfig;
 use crate::storage::settings_store::{AppSettings, MaintenanceInterval};
@@ -69,25 +70,34 @@ struct App {
     settings_window: RefCell<Option<SettingsWindow>>,
     /// About 창.
     about_window: RefCell<Option<AboutWindow>>,
-    /// tray tooltip에 보여줄 상태.
+    /// 마지막 작업 결과 상태 (Idle, Error 등). 실행 중 상태는 [`App::activity`]가 작업에서 계산한다.
     status: Cell<TrayStatus>,
-    /// 실행 중인 background 작업.
+    /// 모든 저장소를 다루는 작업 (시작 시 로드, Clean All, Update All, 주기 작업).
     job: RefCell<Option<RunningJob>>,
-    /// Scan All과 개별 Scan이 공유하는 실행·대기 목록.
-    scans: RefCell<ScanQueue>,
+    /// 저장소 줄 작업의 실행·대기 목록. 저장소마다 작업 하나만 둔다.
+    repository_jobs: RefCell<RepositoryQueue<RepositoryTask>>,
+    /// 저장소 목록 변경, 일괄 등록, 설정 저장. 같은 파일을 겹쳐 쓰지 않도록 하나만 실행한다.
+    store_job: RefCell<Option<StoreJob>>,
+    /// 진행 중인 Scan 묶음이 있는지. 묶음이 끝나면 합계를 tray 결과로 남긴다.
+    scan_batch: Cell<bool>,
     /// 현재 묶음에서 끝난 검사의 합계. 상세 계획은 보관하지 않는다.
     scan_totals: RefCell<PlanTotals>,
     /// 현재 묶음에서 완료한 저장소 수.
     scan_completed: Cell<usize>,
     /// 현재 검사 묶음을 사용자가 취소했는지.
     scan_cancelled: Cell<bool>,
+    /// Clean 확인 창을 쓰는 정리 흐름의 대상. 검사 시작부터 실행 결과까지 유지한다.
+    cleanup_owner: Cell<Option<CleanupOwner>>,
     /// 사용자 확인을 기다리는 정리 계획. dialog를 닫거나 실행을 시작하면 비운다.
     pending: RefCell<Option<PendingCleanup>>,
+    /// 저장소 하나의 확인된 계획. queue에서 실행 자리가 나면 worker로 넘긴다.
+    queued_cleanup: RefCell<Option<PendingCleanup>>,
     /// 등록 저장소와 화면 요약. 시작 시 한 번 읽고 작업 결과로 갱신한다. 저장소 수에 비례해 작다.
     repositories: RefCell<Vec<RepositoryEntry>>,
     /// 화면 동작에 필요한 설정 사본 (좌클릭 동작, 설정 창 초기값). worker는 파일을 새로 읽는다.
     settings: RefCell<AppSettings>,
-    /// 현재 진행 상황 문구. 나중에 연 메인 창에도 보여주기 위해 들고 있는다.
+    /// 전체 작업·저장 작업의 진행 상황 문구. 나중에 연 메인 창에도 보여주기 위해 들고 있는다.
+    /// 저장소 줄 작업의 진행 문구는 queue 상태에서 그때그때 만든다.
     progress: RefCell<String>,
     /// 메인 창 하단 안내 문구.
     notice: RefCell<String>,
@@ -119,12 +129,73 @@ struct EditorView {
     id: RepositoryId,
 }
 
-/// 실행 중인 작업.
+/// 실행 중인 전체 작업.
 struct RunningJob {
     /// worker thread.
     job: Job,
-    /// 사용자가 취소할 수 있는 작업인지 (Scan, Clean). 목록 저장 같은 짧은 작업은 취소하지 않는다.
+    /// 사용자가 취소할 수 있는 작업인지 (Scan, Clean, Update). 시작 시 로드는 취소하지 않는다.
     cancellable: bool,
+    /// 실행하는 동안 tray tooltip에 보여줄 상태. 로드처럼 알릴 필요 없는 작업은 `Idle`.
+    activity: TrayStatus,
+}
+
+/// 실행 중인 저장 작업.
+struct StoreJob {
+    /// worker thread. 짧은 파일 작업이라 취소하지 않는다.
+    job: Job,
+    /// 설정을 바꾸는 저장소. 저장하는 동안 그 줄의 다른 작업을 막는다. 등록·설정 저장은 `None`.
+    target: Option<RepositoryId>,
+}
+
+/// Clean 확인 창을 쓰는 정리 흐름의 대상.
+///
+/// 확인 창이 하나뿐이라 정리 흐름은 한 번에 하나만 진행한다. 저장소 하나의 정리 중에는 다른
+/// 저장소의 Clean만 막고, Scan·Update 등은 받는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupOwner {
+    /// Clean All. 확인을 기다리는 동안에도 다른 작업을 받지 않는다.
+    All,
+    /// 저장소 하나의 Clean.
+    Repository(RepositoryId),
+}
+
+/// 저장소별 queue에 넣는 작업 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepositoryTask {
+    /// 개별 Scan과 Scan All. 결과를 Scan 묶음 합계에 더한다.
+    Scan,
+    /// 상세 화면용 검사.
+    Details,
+    /// Clean 확인 창을 띄우기 전 검사.
+    CleanScan,
+    /// 확인 창에서 고른 항목 정리.
+    Cleanup,
+    /// fetch와 로컬 브랜치 최신화.
+    Update,
+}
+
+impl RepositoryTask {
+    /// 저장소 줄에 보여줄 상태 문구. 실행 자리를 기다리는 중이면 `running`이 `false`.
+    fn label(self, running: bool) -> &'static str {
+        match (self, running) {
+            (Self::Scan | Self::Details | Self::CleanScan, true) => "Scanning…",
+            (Self::Cleanup, true) => "Cleaning…",
+            (Self::Update, true) => "Updating…",
+            (Self::Scan, false) => "Queued for scan",
+            (Self::Cleanup, false) => "Queued for cleanup",
+            (Self::Update, false) => "Queued for update",
+            (Self::Details | Self::CleanScan, false) => "Queued",
+        }
+    }
+
+    /// 실행하는 동안 tray tooltip에 보여줄 상태.
+    fn activity(self) -> TrayStatus {
+        match self {
+            Self::Scan | Self::Details | Self::CleanScan => TrayStatus::Scanning,
+            Self::Cleanup => TrayStatus::CleaningUp,
+            Self::Update => TrayStatus::Updating,
+        }
+    }
 }
 
 /// Scan을 시작한 이유. 결과를 받은 뒤 할 일이 다르다.
@@ -185,6 +256,11 @@ fn progress_to_ui(text: String) {
     deliver_to_ui(move |app| app.set_progress(text));
 }
 
+/// 정리 worker의 진행 상황 문구를 UI thread의 확인 dialog로 넘기는 callback.
+fn cleanup_progress_to_ui(text: String) {
+    deliver_to_ui(move |app| app.set_cleanup_progress(text));
+}
+
 /// tray를 띄우고 Slint event loop를 실행한다. 사용자가 Quit을 선택하면 반환한다.
 ///
 /// 시작 시 설정·저장소 목록만 읽고 Scan은 하지 않는다 (PLAN 28장). 종료할 때 실행 중인 작업이 있으면
@@ -205,11 +281,15 @@ pub fn run() -> Result<(), PlatformError> {
         about_window: RefCell::new(None),
         status: Cell::new(TrayStatus::Idle),
         job: RefCell::new(None),
-        scans: RefCell::new(ScanQueue::default()),
+        repository_jobs: RefCell::new(RepositoryQueue::default()),
+        store_job: RefCell::new(None),
+        scan_batch: Cell::new(false),
         scan_totals: RefCell::new(PlanTotals::default()),
         scan_completed: Cell::new(0),
         scan_cancelled: Cell::new(false),
+        cleanup_owner: Cell::new(None),
         pending: RefCell::new(None),
+        queued_cleanup: RefCell::new(None),
         repositories: RefCell::new(Vec::new()),
         settings: RefCell::new(AppSettings::default()),
         progress: RefCell::new(String::new()),
@@ -222,7 +302,13 @@ pub fn run() -> Result<(), PlatformError> {
     });
     connect_tray(&app.tray);
     APP.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&app)));
-    app.start_job("load", false, |_| tasks::load_state(), App::finish_load);
+    app.start_job(
+        "load",
+        false,
+        TrayStatus::Idle,
+        |_| tasks::load_state(),
+        App::finish_load,
+    );
     drop(app);
 
     log::info!("tray started");
@@ -232,11 +318,15 @@ pub fn run() -> Result<(), PlatformError> {
 
     let app = APP.with(|slot| slot.borrow_mut().take());
     if let Some(app) = app {
-        app.scans.borrow_mut().join();
+        app.repository_jobs.borrow_mut().join();
         if let Some(running) = app.job.borrow_mut().take() {
             log::info!("waiting for the running job to stop");
             running.job.cancel();
             running.job.join();
+        }
+        // 저장 작업은 파일 하나를 쓰는 짧은 작업이라 취소하지 않고 끝까지 기다린다.
+        if let Some(store) = app.store_job.borrow_mut().take() {
+            store.job.join();
         }
     }
     log::info!("tray stopped");
@@ -267,8 +357,10 @@ fn dispatch(command: AppCommand) {
             }
         }
         AppCommand::ScanAll => app.start_scan(ScanPurpose::ScanAll),
-        AppCommand::UpdateAll => app.start_maintenance(ScanScope::Enabled, false),
-        AppCommand::UpdateRepository(id) => app.start_maintenance(ScanScope::Only(id), false),
+        AppCommand::UpdateAll => app.start_maintenance(false),
+        AppCommand::UpdateRepository(id) => {
+            app.request_repository_task(id, RepositoryTask::Update);
+        }
         AppCommand::CleanAll => app.start_scan(ScanPurpose::CleanAll),
         AppCommand::CancelJob => app.cancel_job(),
         AppCommand::AddRepository => app.pick_repository_folder(),
@@ -294,11 +386,45 @@ fn dispatch(command: AppCommand) {
 }
 
 impl App {
-    /// 실행 중인 작업이 있거나 Clean 확인을 기다리는 중이면 `true`.
+    /// 모든 저장소를 다루는 작업이 실행 중이거나 Clean All 확인을 기다리는 중이면 `true`.
+    ///
+    /// 이때는 저장소 줄 작업도 받지 않는다. 전체 작업은 worker가 읽은 목록으로 화면을 맞추므로
+    /// 그 사이 다른 작업이 목록이나 요약을 바꾸면 결과가 섞인다.
+    fn exclusive(&self) -> bool {
+        self.job.borrow().is_some() || self.cleanup_owner.get() == Some(CleanupOwner::All)
+    }
+
+    /// 저장소 줄 작업을 받지 않는 상태면 `true`. 전체 작업 중이거나 queue 취소를 기다리는 중이다.
+    fn rows_locked(&self) -> bool {
+        self.exclusive() || self.repository_jobs.borrow().is_cancelling()
+    }
+
+    /// 저장소 줄 작업, 저장 작업, 저장소 하나의 정리 흐름 중 하나라도 진행 중이면 `true`.
+    fn local_work(&self) -> bool {
+        self.repository_jobs.borrow().has_work()
+            || self.store_job.borrow().is_some()
+            || matches!(self.cleanup_owner.get(), Some(CleanupOwner::Repository(_)))
+    }
+
+    /// 실행 중이거나 기다리는 작업이 하나라도 있으면 `true`. 전체 작업과 주기 timer는 이때 시작하지 않는다.
     fn is_busy(&self) -> bool {
-        self.job.borrow().is_some()
-            || self.pending.borrow().is_some()
-            || self.scans.borrow().has_work()
+        self.exclusive() || self.local_work()
+    }
+
+    /// `id` 저장소에 실행·대기·확인 중인 작업이 있으면 `true`. 같은 저장소의 작업을 겹치지 않는다.
+    fn repository_busy(&self, id: RepositoryId) -> bool {
+        self.repository_jobs.borrow().contains(id)
+            || self.cleanup_owner.get() == Some(CleanupOwner::Repository(id))
+            || self
+                .store_job
+                .borrow()
+                .as_ref()
+                .is_some_and(|store| store.target == Some(id))
+    }
+
+    /// 폴더 등록 worker를 지금 시작할 수 없으면 `true`. 대기 목록에 보관했다가 나중에 처리한다.
+    fn registration_blocked(&self) -> bool {
+        self.exclusive() || self.store_job.borrow().is_some() || self.folder_picker_open.get()
     }
 
     /// tray 상태를 바꾸고 화면에 반영한다.
@@ -307,23 +433,36 @@ impl App {
         self.refresh_busy();
     }
 
-    /// busy 여부, tooltip 상태, 진행 문구를 tray와 메인 창에 반영한다.
+    /// 지금 tooltip에 보여줄 상태. 실행 중인 작업이 있으면 그 상태, 없으면 마지막 결과 상태.
     ///
-    /// `job`/`pending`을 바꾼 뒤에 호출해야 값이 맞는다.
+    /// 저장소 줄 작업이 여러 개면 정리 > 최신화 > 검사 순으로 하나만 보여준다.
+    fn activity(&self) -> TrayStatus {
+        if let Some(running) = self.job.borrow().as_ref()
+            && running.activity != TrayStatus::Idle
+        {
+            return running.activity;
+        }
+        let queue = self.repository_jobs.borrow();
+        queue
+            .tasks()
+            .map(|(_, task, _)| task.activity())
+            .max_by_key(|activity| match activity {
+                TrayStatus::CleaningUp => 3,
+                TrayStatus::Updating => 2,
+                _ => 1,
+            })
+            .unwrap_or_else(|| self.status.get())
+    }
+
+    /// 작업 상태를 tray, 메인 창 버튼, 저장소 줄, 진행 문구에 반영한다.
+    ///
+    /// `job`/`repository_jobs`/`store_job`/`cleanup_owner`를 바꾼 뒤에 호출해야 값이 맞는다.
     fn refresh_busy(&self) {
         let busy = self.is_busy();
-        let scans = self.scans.borrow();
-        let scan_blocked =
-            self.job.borrow().is_some() || self.pending.borrow().is_some() || scans.is_cancelling();
-        let scanning = scans.has_work();
-        drop(scans);
-        let status = if scanning {
-            TrayStatus::Scanning
-        } else {
-            self.status.get()
-        };
+        let locked = self.rows_locked();
+        let status = self.activity();
         self.tray.set_busy(busy);
-        self.tray.set_scan_blocked(scan_blocked);
+        self.tray.set_scan_blocked(locked);
         let label = if status == TrayStatus::Idle {
             ""
         } else {
@@ -335,25 +474,82 @@ impl App {
             .borrow()
             .as_ref()
             .is_some_and(|running| running.cancellable)
-            || scanning;
+            || self.repository_jobs.borrow().has_work();
         if let Some(view) = self.main_window.borrow().as_ref() {
             view.window.set_busy(busy);
-            view.window.set_scan_blocked(scan_blocked);
+            view.window.set_locked(locked);
+            view.window.set_saving(self.store_job.borrow().is_some());
+            view.window
+                .set_clean_blocked(self.cleanup_owner.get().is_some());
             view.window
                 .set_picking_folders(self.folder_picker_open.get());
             view.window.set_can_cancel(can_cancel);
-            view.window
-                .set_progress(self.progress.borrow().as_str().into());
+        }
+        self.refresh_progress();
+        self.refresh_rows();
+    }
+
+    /// 메인 창 하단 진행 문구를 현재 작업에 맞춘다.
+    fn refresh_progress(&self) {
+        if let Some(view) = self.main_window.borrow().as_ref() {
+            view.window.set_progress(self.progress_text().into());
         }
     }
 
-    /// 진행 상황 문구를 바꾼다. 확인 dialog가 실행 단계면 거기에도 보여준다.
+    /// 메인 창 하단 진행 문구.
+    ///
+    /// 전체 작업과 저장 작업은 worker가 보낸 문구를, 저장소 줄 작업은 queue의 종류별 개수를 쓴다.
+    fn progress_text(&self) -> String {
+        let progress = self.progress.borrow();
+        if self.job.borrow().is_some() || !progress.is_empty() {
+            return progress.clone();
+        }
+        let queue = self.repository_jobs.borrow();
+        if !queue.has_work() {
+            return String::new();
+        }
+        if queue.is_cancelling() {
+            return format!(
+                "Cancelling: waiting for {} running repositories…",
+                queue.running_count()
+            );
+        }
+        let mut work = text::RepositoryWork {
+            scanned: if self.scan_batch.get() {
+                self.scan_completed.get()
+            } else {
+                0
+            },
+            ..text::RepositoryWork::default()
+        };
+        for (_, task, running) in queue.tasks() {
+            if !running {
+                work.queued += 1;
+                continue;
+            }
+            match task.activity() {
+                TrayStatus::CleaningUp => work.cleaning += 1,
+                TrayStatus::Updating => work.updating += 1,
+                _ => work.scanning += 1,
+            }
+        }
+        text::repository_work_progress(&work)
+    }
+
+    /// 전체 작업·저장 작업의 진행 상황 문구를 바꾼다.
     fn set_progress(&self, text: String) {
+        *self.progress.borrow_mut() = text;
+        self.refresh_progress();
+    }
+
+    /// 정리 worker의 진행 상황 문구를 확인 dialog에 보여준다. Clean All이면 메인 창에도 보여준다.
+    fn set_cleanup_progress(&self, text: String) {
         if let Some(dialog) = self.cleanup_dialog.borrow().as_ref() {
             dialog.set_progress(text.as_str().into());
         }
-        *self.progress.borrow_mut() = text;
-        self.refresh_busy();
+        if self.job.borrow().is_some() {
+            self.set_progress(text);
+        }
     }
 
     /// tray 메뉴의 "Last result" 문구를 바꾼다.
@@ -373,18 +569,20 @@ impl App {
         }
     }
 
-    /// `work`를 background에서 실행하고, 끝나면 UI thread에서 `finish`를 호출한다.
+    /// 모든 저장소를 다루는 `work`를 background에서 실행하고, 끝나면 UI thread에서 `finish`를 호출한다.
     ///
-    /// 이미 작업이 실행 중이면 시작하지 않고 `false`를 돌려준다. `finish`의 두 번째 인자가
-    /// `None`이면 worker가 panic했다.
+    /// 다른 전체 작업, 저장소 줄 작업, 저장 작업이 있으면 시작하지 않고 `false`를 돌려준다. 확인을
+    /// 기다리던 Clean All 계획의 실행은 여기서 시작하므로 Clean All 정리 흐름은 막지 않는다.
+    /// `finish`의 두 번째 인자가 `None`이면 worker가 panic했다.
     fn start_job<T: Send + 'static>(
         &self,
         name: &str,
         cancellable: bool,
+        activity: TrayStatus,
         work: impl FnOnce(&CancellationToken) -> T + Send + 'static,
         finish: impl FnOnce(&App, Option<T>) + Send + 'static,
     ) -> bool {
-        if self.job.borrow().is_some() || self.scans.borrow().has_work() {
+        if self.job.borrow().is_some() || self.local_work() {
             log::info!("{name} ignored: another job is running");
             return false;
         }
@@ -393,13 +591,16 @@ impl App {
             deliver_to_ui(move |app| {
                 app.finish_job();
                 finish(app, output);
-                app.schedule_registration();
-                app.resume_maintenance();
+                app.after_background_work();
             });
         });
         match spawned {
             Ok(job) => {
-                *self.job.borrow_mut() = Some(RunningJob { job, cancellable });
+                *self.job.borrow_mut() = Some(RunningJob {
+                    job,
+                    cancellable,
+                    activity,
+                });
                 self.refresh_busy();
                 true
             }
@@ -412,7 +613,7 @@ impl App {
         }
     }
 
-    /// 끝난 작업을 정리한다. worker는 결과를 넘긴 직후 종료하므로 join은 바로 끝난다.
+    /// 끝난 전체 작업을 정리한다. worker는 결과를 넘긴 직후 종료하므로 join은 바로 끝난다.
     fn finish_job(&self) {
         let running = self.job.borrow_mut().take();
         if let Some(running) = running {
@@ -422,12 +623,84 @@ impl App {
         self.refresh_busy();
     }
 
-    /// 진행 중인 Scan / Clean에 취소를 요청한다.
+    /// 저장소 목록·설정 파일을 바꾸는 `work`를 background에서 실행한다.
+    ///
+    /// 같은 파일을 겹쳐 쓰지 않도록 저장 작업은 하나만 실행한다. 전체 작업 중이거나 `target`
+    /// 저장소에 다른 작업이 있으면 시작하지 않고 `false`를 돌려준다. 다른 저장소의 줄 작업과는
+    /// 겹쳐도 된다. 그 worker는 시작할 때 읽은 목록만 쓰고, 결과로 화면 목록을 바꾸지 않는다.
+    fn start_store_job<T: Send + 'static>(
+        &self,
+        name: &str,
+        target: Option<RepositoryId>,
+        work: impl FnOnce() -> T + Send + 'static,
+        finish: impl FnOnce(&App, Option<T>) + Send + 'static,
+    ) -> bool {
+        if self.exclusive()
+            || self.store_job.borrow().is_some()
+            || target.is_some_and(|id| self.repository_busy(id))
+        {
+            log::info!("{name} ignored: another job is using the same data");
+            return false;
+        }
+        self.pause_maintenance();
+        let spawned = jobs::spawn(
+            name,
+            move |_| work(),
+            move |output| {
+                deliver_to_ui(move |app| {
+                    app.finish_store_job();
+                    finish(app, output);
+                    app.after_background_work();
+                });
+            },
+        );
+        match spawned {
+            Ok(job) => {
+                *self.store_job.borrow_mut() = Some(StoreJob { job, target });
+                self.refresh_busy();
+                true
+            }
+            Err(error) => {
+                log::error!("failed to start {name}: {error}");
+                self.set_notice(&format!("Could not start background work: {error}"));
+                self.resume_maintenance();
+                false
+            }
+        }
+    }
+
+    /// 끝난 저장 작업을 정리한다.
+    fn finish_store_job(&self) {
+        let store = self.store_job.borrow_mut().take();
+        if let Some(store) = store {
+            store.job.join();
+        }
+        self.progress.borrow_mut().clear();
+        self.refresh_busy();
+    }
+
+    /// 작업 하나가 끝난 뒤 미뤄 둔 폴더 등록과 주기 timer를 이어 간다.
+    fn after_background_work(&self) {
+        self.schedule_registration();
+        self.resume_maintenance();
+    }
+
+    /// 메인 창 Cancel: 진행 중인 전체 작업과 저장소 줄 작업에 모두 취소를 요청한다.
     fn cancel_job(&self) {
-        if self.scans.borrow().has_work() {
-            self.scan_cancelled.set(true);
-            self.scans.borrow_mut().cancel();
-            self.refresh_scan_progress();
+        if self.repository_jobs.borrow().has_work() {
+            if self.scan_batch.get() {
+                self.scan_cancelled.set(true);
+            }
+            let discarded = self.repository_jobs.borrow_mut().cancel();
+            self.release_discarded(discarded);
+            if let Some(CleanupOwner::Repository(id)) = self.cleanup_owner.get()
+                && self.repository_jobs.borrow().is_running(id)
+            {
+                self.set_cleanup_progress(String::from(
+                    "Cancelling after the running repository finishes…",
+                ));
+            }
+            self.after_repository_jobs_changed();
         }
         let cancelled = self.job.borrow().as_ref().is_some_and(|running| {
             if running.cancellable {
@@ -436,9 +709,30 @@ impl App {
             running.cancellable
         });
         if cancelled {
-            self.set_progress(String::from(
-                "Cancelling after the running repositories finish…",
-            ));
+            let text = String::from("Cancelling after the running repositories finish…");
+            if self.cleanup_owner.get() == Some(CleanupOwner::All) {
+                self.set_cleanup_progress(text);
+            } else {
+                self.set_progress(text);
+            }
+        }
+    }
+
+    /// 확인 dialog Cancel: 진행 중인 정리만 취소한다. 다른 저장소의 작업은 그대로 둔다.
+    fn cancel_cleanup(&self) {
+        let Some(CleanupOwner::Repository(id)) = self.cleanup_owner.get() else {
+            self.cancel_job();
+            return;
+        };
+        let discarded = self.repository_jobs.borrow_mut().cancel_repository(id);
+        match discarded {
+            Some(task) => {
+                self.release_discarded(vec![(id, task)]);
+                self.after_repository_jobs_changed();
+            }
+            None => self.set_cleanup_progress(String::from(
+                "Cancelling after the running repository finishes…",
+            )),
         }
     }
 
@@ -515,36 +809,75 @@ impl App {
 
     /// Scan을 background에서 시작한다.
     ///
-    /// 일반 Scan은 공유 queue에 추가한다. 정리 전 검사와 상세 검사는 다른 작업과 겹치지 않는다.
+    /// 저장소 하나를 대상으로 하는 검사와 Scan All은 저장소별 queue에 넣는다. Clean All 전 검사는
+    /// 모든 저장소를 다루는 작업이라 다른 작업과 겹치지 않는다. 확인 창이 하나뿐이라 다른 정리
+    /// 흐름이 진행 중이면 새 Clean을 시작하지 않고 그 창을 앞으로 가져온다.
     fn start_scan(&self, purpose: ScanPurpose) {
-        if matches!(purpose, ScanPurpose::ScanAll | ScanPurpose::Scan(_)) {
-            self.enqueue_scans(purpose.scope());
+        if purpose.cleans() && self.cleanup_owner.get().is_some() {
+            log::info!("{purpose:?} ignored: another cleanup is in progress");
+            self.show_existing_cleanup_dialog();
             return;
         }
-        if self.is_busy() {
-            log::info!("{purpose:?} ignored: another job is running");
-            if let Some(dialog) = self.cleanup_dialog.borrow().as_ref()
-                && let Err(error) = dialog.show()
-            {
-                log::error!("failed to show cleanup dialog: {error}");
+        match purpose {
+            ScanPurpose::ScanAll | ScanPurpose::Scan(_) => self.enqueue_scans(purpose.scope()),
+            ScanPurpose::Details(id) => {
+                self.request_repository_task(id, RepositoryTask::Details);
             }
-            return;
-        }
-        let scope = purpose.scope();
-        let want_detail = matches!(purpose, ScanPurpose::Details(_));
-        let started = self.start_job(
-            "scan",
-            true,
-            move |cancel| tasks::scan(scope, want_detail, cancel, &mut progress_to_ui),
-            move |app, report| app.finish_scan(purpose, report),
-        );
-        if started {
-            self.set_notice("");
-            self.set_status(TrayStatus::Scanning);
+            ScanPurpose::Clean(id) => {
+                if self.repository_busy(id)
+                    || !self.queue_repository_task(id, RepositoryTask::CleanScan)
+                {
+                    log::info!("{purpose:?} ignored: the repository is busy");
+                    return;
+                }
+                // worker 생성이 바로 실패해도 정리 흐름이 끝나도록 시작 전에 대상을 정한다.
+                self.cleanup_owner.set(Some(CleanupOwner::Repository(id)));
+                self.set_notice("");
+                self.start_ready_repository_jobs();
+            }
+            ScanPurpose::CleanAll => {
+                if self.is_busy() {
+                    log::info!("{purpose:?} ignored: another job is running");
+                    return;
+                }
+                let started = self.start_job(
+                    "scan",
+                    true,
+                    TrayStatus::Scanning,
+                    move |cancel| {
+                        tasks::scan(ScanScope::Enabled, false, cancel, &mut progress_to_ui)
+                    },
+                    move |app, report| app.finish_scan(purpose, report),
+                );
+                if started {
+                    self.cleanup_owner.set(Some(CleanupOwner::All));
+                    self.set_notice("");
+                    self.refresh_busy();
+                }
+            }
         }
     }
 
+    /// 진행 중인 정리 흐름의 확인 창이 있으면 앞으로 가져온다.
+    fn show_existing_cleanup_dialog(&self) {
+        if let Some(dialog) = self.cleanup_dialog.borrow().as_ref()
+            && let Err(error) = dialog.show()
+        {
+            log::error!("failed to show cleanup dialog: {error}");
+        }
+    }
+
+    /// 정리 흐름을 끝낸다. 실행 결과를 받았거나, 지울 것이 없거나, 확인 전에 버렸을 때 부른다.
+    fn end_cleanup_flow(&self) {
+        self.cleanup_owner.set(None);
+        self.queued_cleanup.borrow_mut().take();
+        self.refresh_busy();
+    }
+
     /// Scan worker 결과를 받는다.
+    ///
+    /// 화면 목록은 Clean All 검사 결과로만 맞춘다. 저장소 하나의 검사는 다른 저장소의 목록 변경과
+    /// 겹칠 수 있어, worker가 시작할 때 읽은 목록으로 덮으면 그 사이 저장한 변경이 화면에서 사라진다.
     fn finish_scan(&self, purpose: ScanPurpose, report: Option<CleanupResult<ScanReport>>) {
         let report = match report {
             Some(Ok(report)) => report,
@@ -552,16 +885,24 @@ impl App {
                 log::error!("scan aborted: {error}");
                 self.set_last_result(&format!("Scan failed: {error}"));
                 self.set_notice(&format!("Scan failed: {error}"));
+                if purpose.cleans() {
+                    self.end_cleanup_flow();
+                }
                 self.set_status(TrayStatus::Error);
                 return;
             }
             None => {
                 self.set_last_result("Scan stopped by an internal error");
+                if purpose.cleans() {
+                    self.end_cleanup_flow();
+                }
                 self.set_status(TrayStatus::Error);
                 return;
             }
         };
-        self.replace_repositories(report.repositories);
+        if purpose == ScanPurpose::CleanAll {
+            self.replace_repositories(report.repositories);
+        }
         for summary in report.summaries {
             self.update_summary(summary.repository_id, |entry| {
                 entry.base = summary.base;
@@ -600,6 +941,7 @@ impl App {
         if selectable == 0 {
             // 사용자가 Clean을 눌렀으니 지울 것이 없다는 것도 창으로 알려준다.
             self.show_cleanup_stage(DialogStage::Done, &summary, &counts, &report.problems);
+            self.end_cleanup_flow();
             self.set_status(status);
             return;
         }
@@ -647,31 +989,45 @@ impl App {
     }
 
     /// 확인을 기다리던 계획을 background에서 실행한다.
+    ///
+    /// Clean All은 전체 작업으로, 저장소 하나의 정리는 그 저장소의 queue 작업으로 실행한다.
+    /// 저장소 하나의 정리는 실행 자리가 날 때까지 기다릴 수 있다.
     fn start_cleanup(&self) {
         let pending = self.pending.borrow_mut().take();
         let Some(pending) = pending else {
             return;
         };
-        let started = self.start_job(
-            "cleanup",
-            true,
-            move |cancel| tasks::clean(&pending, cancel, &mut progress_to_ui),
-            App::finish_cleanup,
-        );
-        if started {
-            if let Some(dialog) = self.cleanup_dialog.borrow().as_ref() {
-                dialog.set_progress("".into());
-                dialog.set_stage(DialogStage::Running);
-                // 실행을 시작하면 선택 목록은 더 쓰지 않는다. 결과를 기다리는 동안 들고 있지 않는다.
-                dialog.set_items(slint::ModelRc::default());
+        if let Some(dialog) = self.cleanup_dialog.borrow().as_ref() {
+            dialog.set_progress("".into());
+            dialog.set_stage(DialogStage::Running);
+            // 실행을 시작하면 선택 목록은 더 쓰지 않는다. 결과를 기다리는 동안 들고 있지 않는다.
+            dialog.set_items(slint::ModelRc::default());
+        }
+        let started = match self.cleanup_owner.get() {
+            Some(CleanupOwner::Repository(id)) => {
+                *self.queued_cleanup.borrow_mut() = Some(pending);
+                let queued = self.queue_repository_task(id, RepositoryTask::Cleanup);
+                if queued {
+                    // worker 생성이 바로 실패하면 이 안에서 결과 단계로 넘어간다.
+                    self.start_ready_repository_jobs();
+                }
+                queued
             }
-            self.set_status(TrayStatus::CleaningUp);
-        } else {
+            _ => self.start_job(
+                "cleanup",
+                true,
+                TrayStatus::CleaningUp,
+                move |cancel| tasks::clean(&pending, cancel, &mut cleanup_progress_to_ui),
+                App::finish_cleanup,
+            ),
+        };
+        if !started {
             self.set_last_result("Could not start cleanup");
             if let Some(dialog) = self.cleanup_dialog.borrow().as_ref() {
                 dialog.set_heading("Could not start cleanup".into());
                 dialog.set_stage(DialogStage::Done);
             }
+            self.end_cleanup_flow();
             self.set_status(TrayStatus::Error);
         }
     }
@@ -680,6 +1036,7 @@ impl App {
     ///
     /// 확인 dialog가 아직 열려 있으면 결과 단계로 바꾸고, 닫혔으면 tray 문구만 바꾼다.
     fn finish_cleanup(&self, report: Option<CleanReport>) {
+        self.end_cleanup_flow();
         let has_dialog = self.cleanup_dialog.borrow().is_some();
         let Some(report) = report else {
             let text = "Cleanup stopped by an internal error";
@@ -716,8 +1073,10 @@ impl App {
     }
 
     /// native 다중 폴더 선택 창을 띄운다. 선택 중에는 같은 창을 다시 열지 않는다.
+    ///
+    /// 저장소 줄 작업 중에도 열 수 있다. 고른 폴더는 저장 작업이 비면 등록한다.
     fn pick_repository_folder(&self) {
-        if self.is_busy() || self.folder_picker_open.replace(true) {
+        if self.exclusive() || self.folder_picker_open.replace(true) {
             return;
         }
         self.pause_maintenance();
@@ -764,7 +1123,7 @@ impl App {
     /// 다중 선택과 드롭 경로를 합친다. Git과 파일 시스템 검증은 worker에서만 수행한다.
     fn enqueue_repositories(&self, paths: impl IntoIterator<Item = PathBuf>) {
         self.registration_queue.borrow_mut().extend(paths);
-        if self.is_busy() && !self.registration_queue.borrow().is_empty() {
+        if self.registration_blocked() && !self.registration_queue.borrow().is_empty() {
             self.set_notice(
                 "Repository folders queued. They will be added after the current operation.",
             );
@@ -774,10 +1133,7 @@ impl App {
 
     /// 입력이 있을 때만 일회성 timer를 예약해 여러 파일 드롭 이벤트를 한 묶음으로 모은다.
     fn schedule_registration(&self) {
-        if self.is_busy()
-            || self.folder_picker_open.get()
-            || self.registration_queue.borrow().is_empty()
-        {
+        if self.registration_blocked() || self.registration_queue.borrow().is_empty() {
             return;
         }
         self.registration_timer.start(
@@ -787,15 +1143,17 @@ impl App {
         );
     }
 
-    /// 다른 작업이 끝났을 때 대기 경로를 worker에 넘긴다. 먼저 시작한 작업이 있으면 보관한다.
+    /// 대기 경로를 저장 작업으로 넘긴다. 전체 작업이나 다른 저장 작업이 있으면 보관한다.
+    ///
+    /// 새 저장소만 추가하므로 다른 저장소의 줄 작업과는 겹쳐도 된다.
     fn start_registration(&self) {
-        self.registration_queue.borrow_mut().start_ready(
-            self.is_busy() || self.folder_picker_open.get(),
-            |paths| {
-                self.start_job(
+        self.registration_queue
+            .borrow_mut()
+            .start_ready(self.registration_blocked(), |paths| {
+                self.start_store_job(
                     "register",
-                    false,
-                    move |_| {
+                    None,
+                    move || {
                         registration::add_repositories(
                             &tasks::data_dir()?,
                             &paths,
@@ -804,8 +1162,7 @@ impl App {
                     },
                     App::finish_registration,
                 )
-            },
-        );
+            });
     }
 
     /// 일괄 등록 요약을 표시하고, 실패한 폴더가 있으면 이유를 상세 창에서 보여준다.
@@ -849,15 +1206,25 @@ impl App {
     }
 
     /// 저장소 목록 변경을 background에서 저장한다. `from_editor`면 결과를 편집 창에 알린다.
+    ///
+    /// 바꾸는 저장소에 다른 작업이 있으면 저장하지 않는다. 실행 중인 작업이 시작할 때 읽은 설정과
+    /// 화면의 설정이 달라지지 않게 하기 위해서다.
     fn change_repositories(&self, change: RepositoryChange, from_editor: bool) {
-        let started = self.start_job(
+        let target = match &change {
+            RepositoryChange::Add(_) => None,
+            RepositoryChange::Update(config) => Some(config.id),
+            RepositoryChange::Remove(id) | RepositoryChange::SetEnabled(id, _) => Some(*id),
+        };
+        let started = self.start_store_job(
             "repositories",
-            false,
-            move |_| tasks::apply_change(change),
+            target,
+            move || tasks::apply_change(change),
             move |app, result| app.finish_change(result, from_editor),
         );
         if !started && from_editor {
-            self.set_editor_error("Another job is running. Try again when it finishes.");
+            self.set_editor_error(
+                "This repository or the repository list is busy. Try again when it finishes.",
+            );
         }
     }
 
@@ -906,10 +1273,11 @@ impl App {
     /// 설정 저장을 background에서 시작한다. 성공하면 설정 사본을 바꾸고 설정 창을 닫는다.
     fn save_settings(&self, settings: AppSettings) {
         let apply_autostart = self.settings.borrow().start_at_login != settings.start_at_login;
-        let started = self.start_job(
+        // 실행 중인 저장소 작업은 시작할 때 읽은 설정을 그대로 쓰고, 다음 작업부터 새 설정을 읽는다.
+        let started = self.start_store_job(
             "settings",
-            false,
-            move |_| tasks::save_settings(&settings, apply_autostart).map(|()| settings),
+            None,
+            move || tasks::save_settings(&settings, apply_autostart).map(|()| settings),
             |app, result| match result {
                 Some(Ok(settings)) => {
                     let interval_changed = app.settings.borrow().maintenance_interval_minutes
@@ -932,11 +1300,13 @@ impl App {
     /// 앱을 종료한다. 실행 중인 작업에는 취소를 요청하고, 확인 대기 중인 계획은 버린다.
     fn quit(&self) {
         self.maintenance_timer.stop();
-        self.scans.borrow_mut().cancel();
+        // 아직 시작하지 않은 작업은 버린다. 결과를 보여줄 창도 곧 사라지므로 뒷정리하지 않는다.
+        self.repository_jobs.borrow_mut().cancel();
         if let Some(running) = self.job.borrow().as_ref() {
             running.job.cancel();
         }
         self.pending.borrow_mut().take();
+        self.queued_cleanup.borrow_mut().take();
         if let Err(error) = slint::quit_event_loop() {
             log::error!("failed to quit event loop: {error}");
         }
@@ -971,42 +1341,47 @@ impl App {
                 .start(slint::TimerMode::SingleShot, delay, || {
                     with_app(|app| {
                         app.schedule.borrow_mut().fired();
-                        app.start_maintenance(ScanScope::Enabled, true);
+                        app.start_maintenance(true);
                     });
                 });
         }
     }
 
-    /// 수동 최신화 또는 미리 동의한 주기 최신화·정리를 하나의 worker에서 실행한다.
-    fn start_maintenance(&self, scope: ScanScope, clean: bool) {
+    /// enabled 저장소 전체의 수동 최신화(Update All) 또는 미리 동의한 주기 최신화·정리를 하나의
+    /// worker에서 실행한다. 저장소 하나의 최신화는 저장소별 queue에서 실행한다.
+    fn start_maintenance(&self, clean: bool) {
         if self.is_busy() {
             return;
         }
         let started = self.start_job(
             "update",
             true,
+            TrayStatus::Updating,
             move |cancel| {
                 maintenance::run(
                     &tasks::data_dir()?,
-                    scope,
+                    ScanScope::Enabled,
                     clean,
                     cancel,
                     &mut progress_to_ui,
                 )
             },
-            move |app, report| app.finish_maintenance(report, !clean),
+            move |app, report| app.finish_maintenance(report, !clean, ScanScope::Enabled),
         );
         if started {
             self.set_notice("");
-            self.set_status(TrayStatus::Updating);
         }
     }
 
     /// 최신화 결과와 주기 정리 결과를 목록·tray에 반영한다. 자동 실행은 창을 만들지 않는다.
+    ///
+    /// 화면 목록은 전체 최신화 결과로만 맞춘다. 저장소 하나의 최신화는 다른 저장소의 목록 변경과
+    /// 겹칠 수 있기 때문이다 ([`App::finish_scan`]과 같은 이유).
     fn finish_maintenance(
         &self,
         report: Option<CleanupResult<maintenance::MaintenanceReport>>,
         show_detail: bool,
+        scope: ScanScope,
     ) {
         let report = match report {
             Some(Ok(report)) => report,
@@ -1022,7 +1397,9 @@ impl App {
                 return;
             }
         };
-        self.replace_repositories(report.repositories);
+        if scope == ScanScope::Enabled {
+            self.replace_repositories(report.repositories);
+        }
         for (id, outcome) in report.summaries {
             self.update_summary(id, |summary| summary.outcome = outcome);
         }
@@ -1083,21 +1460,34 @@ impl App {
         });
     }
 
-    /// 저장소별 Scan 실행·대기 상태를 포함한 화면 행을 만든다.
+    /// 저장소별 작업 상태를 포함한 화면 행을 만든다.
+    ///
+    /// 작업이 있는 줄은 마지막 결과 대신 지금 하는 일을 보여주고, 그 줄의 작업 버튼을 막는다.
     fn repository_rows(&self) -> Vec<RepositoryRowData> {
         let entries = self.repositories.borrow();
-        let scans = self.scans.borrow();
+        let queue = self.repository_jobs.borrow();
+        let owner = self.cleanup_owner.get();
+        let saving = self
+            .store_job
+            .borrow()
+            .as_ref()
+            .and_then(|store| store.target);
         let mut rows = crate::ui::models::repository_rows(&entries, tasks::now_secs());
         for (row, entry) in rows.iter_mut().zip(entries.iter()) {
             let id = entry.config.id;
-            row.scan_pending = scans.contains(id);
-            if row.scan_pending {
-                row.status = if scans.is_running(id) {
-                    "Scanning…"
-                } else {
-                    "Queued for scan"
-                }
-                .into();
+            let label = if let Some(task) = queue.task(id) {
+                Some(task.label(queue.is_running(id)))
+            } else if owner == Some(CleanupOwner::Repository(id)) {
+                // 검사가 끝나 확인 창의 선택을 기다리는 중이다.
+                Some("Waiting for confirmation")
+            } else if saving == Some(id) {
+                Some("Saving…")
+            } else {
+                None
+            };
+            row.busy = label.is_some();
+            if let Some(label) = label {
+                row.status = label.into();
             }
         }
         rows
