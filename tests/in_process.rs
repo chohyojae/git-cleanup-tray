@@ -216,29 +216,90 @@ fn execution_reopens_repository_and_preserves_changed_targets() {
     }
 }
 
-/// 외부 필터가 설정된 저장소는 보수적으로 Git 명령으로 조회하며 판정을 유지한다.
+/// Git for Windows 기본 설치가 system 설정에 넣는 값과 같은 LFS filter driver 설정.
+const LFS_FILTER_CONFIG: [(&str, &str); 4] = [
+    ("filter.lfs.clean", "git-lfs clean -- %f"),
+    ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+    ("filter.lfs.process", "git-lfs filter-process"),
+    ("filter.lfs.required", "true"),
+];
+
+/// LFS filter 설정이 없으면 Scan과 파일 상태 검사 모두 Git process 없이 끝난다.
+///
+/// 연결 워크트리가 있는 [`common::Scenario`]를 써서, Scan이 각 워크트리의 파일 상태까지 검사하는
+/// 경로를 지나도록 한다.
 #[test]
-fn configured_filters_use_command_reads() {
-    if common::rerun_with_isolated_git_config("configured_filters_use_command_reads") {
+fn repository_without_filter_drivers_reads_without_processes() {
+    if common::rerun_with_isolated_git_config(
+        "repository_without_filter_drivers_reads_without_processes",
+    ) {
         return;
     }
     let sandbox = Sandbox::new();
-    let path = sandbox.clone_with_default("trunk", "필터 미적용 파일 저장소");
-    sandbox.git(&path, &["config", "filter.custom.clean", "cat"]);
+    let scenario = sandbox.scenario();
+    let namespaces = default_namespaces();
+    let input = request(&scenario.work, &namespaces, &[]);
+    let expected = CleanupPlanner::new(&ProcessGitRunner::new())
+        .scan(&input)
+        .expect("command scan");
+    let actual = CleanupPlanner::new(&InProcessGitRunner::new(NoCommands))
+        .scan(&input)
+        .expect("gix scan without filters");
+    assert_same_plan(&expected, &actual);
+}
+
+/// LFS filter가 설정만 되어 있어도 ref·병합·워크트리 조회는 `gix`로 하고, 파일 상태 검사만
+/// `git status`로 처리한다. 계획은 Git 명령 조회와 같아야 한다.
+///
+/// `.gitattributes`에서 `filter=lfs`를 참조하지 않으므로 `git-lfs`가 설치되지 않은 장비에서도
+/// Git은 driver를 실행하지 않는다.
+#[test]
+fn filter_drivers_use_commands_only_for_worktree_status() {
+    if common::rerun_with_isolated_git_config(
+        "filter_drivers_use_commands_only_for_worktree_status",
+    ) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let scenario = sandbox.scenario();
+    for (key, value) in LFS_FILTER_CONFIG {
+        sandbox.git(&scenario.work, &["config", key, value]);
+    }
+    let namespaces = default_namespaces();
+    let input = request(&scenario.work, &namespaces, &[]);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let native = InProcessGitRunner::new(RecordingCommands(Arc::clone(&calls)));
-    let namespaces = default_namespaces();
-    let plan = CleanupPlanner::new(&native)
-        .scan(&request(&path, &namespaces, &[]))
-        .expect("fallback scan");
-    assert_eq!(plan.base.branch, "trunk");
-    assert!(
-        calls
-            .lock()
-            .expect("calls")
-            .iter()
-            .any(|command| command == "for-each-ref")
-    );
+    let expected = CleanupPlanner::new(&ProcessGitRunner::new())
+        .scan(&input)
+        .expect("command scan");
+    let actual = CleanupPlanner::new(&native)
+        .scan(&input)
+        .expect("scan with filter drivers");
+    assert_same_plan(&expected, &actual);
+    {
+        let calls = calls.lock().expect("calls");
+        assert!(!calls.is_empty(), "linked worktree status must use git");
+        assert!(
+            calls.iter().all(|command| command == "status"),
+            "only worktree status may use git: {calls:?}"
+        );
+    }
+    calls.lock().expect("calls").clear();
+    for (path, clean) in [
+        (&scenario.work, true),
+        (&scenario.wt_clean, true),
+        (&scenario.wt_dirty, false),
+        (&scenario.wt_staged, false),
+        (&scenario.wt_untracked, false),
+    ] {
+        assert_eq!(
+            worktree::is_clean(&native, path).expect("status with filter drivers"),
+            clean,
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(*calls.lock().expect("calls"), ["status"; 5]);
 }
 
 /// SHA-256과 packed ref에서도 같은 계획을 만들고 tag object를 커밋 ref로 오인하지 않는다.

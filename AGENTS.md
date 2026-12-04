@@ -128,7 +128,7 @@ cargo build --release     # 성능·크기에 영향을 주는 변경일 때
 PLAN 8, 15, 24장의 요약. 이 규칙을 약화하는 변경은 하지 않는다.
 
 - Git 실행은 반드시 `git::runner::GitRunner`를 거친다. 다른 곳에서 `Command::new("git")`을 쓰지 않는다. UI에서 Git을 직접 실행하지 않는다.
-- 로컬 조회는 `GitRunner::open_read`가 제공하는 `git::read::GitReadRepository`만 사용한다. 기본은 `gix`이며 raw 저장소·ref store·쓰기 API를 `git/` 밖에 노출하지 않는다. Custom Git, `GIT_DIR` 지정, 미검증 필터·fsmonitor·sparse·partial clone·grafts·ref 저장 방식·비표준 upstream 설정은 Git 명령 조회로 처리한다. 권한·손상 오류를 fallback이나 변경 없음으로 숨기지 않는다.
+- 로컬 조회는 `GitRunner::open_read`가 제공하는 `git::read::GitReadRepository`만 사용한다. 기본은 `gix`이며 raw 저장소·ref store·쓰기 API를 `git/` 밖에 노출하지 않는다. Custom Git, `GIT_DIR` 지정, fsmonitor·sparse·partial clone·grafts·ref 저장 방식·비표준 upstream 설정은 Git 명령 조회로 처리한다. `filter.<driver>.*` 설정이 있으면 파일 상태 검사(`is_clean`)만 Git 명령으로 처리한다 (Git for Windows 기본 `filter.lfs.*`, 2026-12-04). 권한·손상 오류를 fallback이나 변경 없음으로 숨기지 않는다.
 - shell command string을 만들지 않는다. executable과 argument를 분리해서 넘기고, branch 이름·path 앞에는 `--`를 둔다.
 - `git::guard`가 `branch -D/-f/--force`, `branch -r`, `worktree remove --force`, `push`, `reset`, `clean`, `stash`, `refs/remote/*` 밖이거나 `--no-deref` 없는 `update-ref -d`를 차단한다. Git은 long option 앞부분(`--forc`)도 받아들이므로 guard도 앞부분 일치로 판별한다. guard를 우회하거나 완화하지 않는다.
 - 강제 삭제의 유일한 예외는 사용자가 Clean 확인 창에서 항목별로 직접 체크한 dirty worktree와 merge되지 않은 branch다 (PLAN 8.5, 2026-11-17 사용자 결정). `git worktree remove --force -- <path>`와 `git branch -D -- <branch>` 두 형태만 `guard::UserApprovedForce` → `GitRunner::run_approved`로 내보낸다. 이 경로를 executor의 `approved_force` 처리 밖에서 쓰지 않고, 형태를 늘리지 않는다. 주기 정리와 확인을 끈 Clean All은 `approved_force`를 채우지 않는다.

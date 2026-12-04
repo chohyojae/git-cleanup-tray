@@ -20,11 +20,29 @@ use git_cleanup_tray::git::default_branch::BaseBranchQuery;
 use git_cleanup_tray::git::repository::RepositoryId;
 
 /// 같은 안전 테스트를 Git 명령과 라이브러리로 각각 실행한다. 기본은 기존 Git 명령이다.
+///
+/// `GIT_CLEANUP_TEST_READS=gix`일 때는 사용자 global·system Git 설정을 읽지 않는 환경이어야 한다.
+/// 그 설정에 `filter.lfs.*`(Git for Windows 기본 설치) 같은 값이 있으면 일부 조회가 Git 명령으로
+/// 바뀌어, 장비마다 검증하는 경로가 달라지기 때문이다.
+///
+/// # Panics
+///
+/// gix 모드인데 `GIT_CONFIG_NOSYSTEM`·`GIT_CONFIG_GLOBAL`이 없거나, 환경 변수로 Git 설정을
+/// 주입(`GIT_CONFIG_COUNT`·`GIT_CONFIG_PARAMETERS`)하고 있으면 실행 방법과 함께 panic한다.
 #[must_use]
 pub fn test_runner() -> git_cleanup_tray::git::in_process::InProcessGitRunner {
     use git_cleanup_tray::git::in_process::InProcessGitRunner;
     use git_cleanup_tray::git::runner::ProcessGitRunner;
     if std::env::var_os("GIT_CLEANUP_TEST_READS").is_some_and(|value| value == "gix") {
+        let isolated = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some()
+            && std::env::var_os("GIT_CONFIG_GLOBAL").is_some()
+            && std::env::var_os("GIT_CONFIG_COUNT").is_none()
+            && std::env::var_os("GIT_CONFIG_PARAMETERS").is_none();
+        assert!(
+            isolated,
+            "GIT_CLEANUP_TEST_READS=gix needs isolated git config: set GIT_CONFIG_NOSYSTEM=1 and \
+             GIT_CONFIG_GLOBAL=<empty file> (see docs/in-process-git/migration-plan.md)"
+        );
         InProcessGitRunner::default()
     } else {
         InProcessGitRunner::commands_only(ProcessGitRunner::new())
