@@ -81,6 +81,8 @@ mod imp {
 mod imp {
     //! Windows: `explorer.exe`, `wt.exe`, `cmd.exe`.
 
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::process::CommandExt;
 
     use super::{Child, Command, Path, io};
@@ -88,9 +90,36 @@ mod imp {
     /// Win32 `CREATE_NEW_CONSOLE`. GUI app에서 띄운 `cmd.exe`가 자기 console 창을 갖게 한다.
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
-    /// `explorer.exe <path>`로 연다.
+    /// `explorer.exe <path>`로 연다. 경로는 [`explorer_path`]로 바꿔 넘긴다.
     pub(super) fn open_folder(path: &Path) -> io::Result<Child> {
-        Command::new("explorer.exe").arg(path).spawn()
+        Command::new("explorer.exe")
+            .arg(explorer_path(path))
+            .spawn()
+    }
+
+    /// `explorer.exe`가 알아보는 경로로 바꾼다.
+    ///
+    /// 등록 경로는 Git이 돌려준 작업 트리 경로라 `D:/repo`처럼 `/`로 구분되어 있다. `explorer.exe`는
+    /// `/` 경로와 `\\?\` 접두어가 붙은 경로를 폴더로 인식하지 못하고 오류 없이 기본 위치(문서)를
+    /// 연다. 그래서 `/`를 `\`로 바꾸고 `\\?\` 접두어를 뗀다. `\\?\UNC\server\share`는
+    /// `\\server\share`로 바꾼다. UTF-8이 아닌 경로도 그대로 두도록 UTF-16 단위로 처리한다.
+    fn explorer_path(path: &Path) -> OsString {
+        let slash = u16::from(b'/');
+        let backslash = u16::from(b'\\');
+        let mut wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .map(|unit| if unit == slash { backslash } else { unit })
+            .collect();
+        let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+        let verbatim_unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        if wide.starts_with(&verbatim_unc) {
+            // 앞의 `\\`는 남기고 `?\UNC\`만 지운다.
+            wide.drain(2..verbatim_unc.len());
+        } else if wide.starts_with(&verbatim) {
+            wide.drain(..verbatim.len());
+        }
+        OsString::from_wide(&wide)
     }
 
     /// Windows Terminal을 먼저 시도하고, 설치되어 있지 않으면 `cmd.exe`를 연다.
@@ -102,6 +131,29 @@ mod imp {
                 .creation_flags(CREATE_NEW_CONSOLE)
                 .spawn(),
             other => other,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// 등록 경로 형식별로 `explorer.exe`가 여는 형식으로 바뀌는지 확인한다.
+        #[test]
+        fn explorer_path_uses_backslashes_without_verbatim_prefix() {
+            let cases = [
+                ("D:/GitRepositories/repo1", r"D:\GitRepositories\repo1"),
+                (
+                    "C:/Users/사용자/작업 폴더/repo",
+                    r"C:\Users\사용자\작업 폴더\repo",
+                ),
+                (r"\\?\D:\GitRepositories\repo1", r"D:\GitRepositories\repo1"),
+                (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+                (r"D:\already\windows", r"D:\already\windows"),
+            ];
+            for (input, expected) in cases {
+                assert_eq!(explorer_path(Path::new(input)), OsString::from(expected));
+            }
         }
     }
 }
