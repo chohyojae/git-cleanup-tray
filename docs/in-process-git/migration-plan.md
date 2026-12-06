@@ -49,17 +49,29 @@ Git 명령도 모든 경합을 원자적으로 막지는 않습니다. `git bran
 
 - ref 저장 방식이 files가 아님(reftable 등)
 - sparse checkout/index, fsmonitor, partial clone, legacy grafts
-- 외부 필터 설정, 축약되거나 여러 개인 `branch.*.merge` 값
+- 축약되거나 여러 개인 `branch.*.merge` 값
+
+`filter.<driver>.*` 설정은 저장소 전체가 아니라 파일 상태 검사만 Git 명령으로 처리합니다. driver는 추적 파일의 내용 비교에만 쓰이기 때문입니다. [측정과 결정 근거](windows-filter-results-2026-12-04.md)
 - 사용자가 Custom Git을 지정했거나 `GIT_DIR` 환경 변수를 사용함
 
 SHA-1·SHA-256, packed refs, 일반 서브모듈은 실제 저장소 테스트에 포함했습니다. shallow·alternates·복잡한 attributes·Windows 경로/대소문자·Git for Windows 설치별 설정은 후속 호환성 검증이 필요합니다. 기능 미지원 이외의 오류를 자동으로 성공 처리하지 않습니다. 저장소 열기나 로컬 조회가 fetch·누락 object 다운로드를 시작하지 않습니다.
 
 ## 검증과 재현
 
-기존 실제 Git 테스트를 두 방식으로 실행합니다. 기본 `cargo test`는 기존 명령 판정을 유지하고, 다음 명령은 같은 정리·기준 브랜치·안전·경합·최신화 테스트를 gix 조회로 실행합니다.
+기존 실제 Git 테스트를 두 방식으로 실행합니다. 기본 `cargo test`는 기존 명령 판정을 유지하고, 다음 명령은 같은 정리·기준 브랜치·안전·경합·최신화 테스트를 gix 조회로 실행합니다. 사용자 global·system 설정에 `filter.lfs.*` 같은 값이 있으면 파일 상태 검사가 Git 명령으로 바뀌므로 gix 모드는 설정을 격리해서 실행해야 하고, 격리하지 않으면 테스트가 실패합니다.
 
 ```sh
-GIT_CLEANUP_TEST_READS=gix cargo test --test cleanup --test default_branch --test safety --test race_conditions --test sync
+: > /tmp/empty-gitconfig
+GIT_CLEANUP_TEST_READS=gix GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/tmp/empty-gitconfig   cargo test --test cleanup --test default_branch --test safety --test race_conditions --test sync
+```
+
+PowerShell에서는 다음과 같습니다.
+
+```powershell
+$empty = New-TemporaryFile
+$env:GIT_CLEANUP_TEST_READS = 'gix'; $env:GIT_CONFIG_NOSYSTEM = '1'; $env:GIT_CONFIG_GLOBAL = $empty.FullName
+cargo test --test cleanup --test default_branch --test safety --test race_conditions --test sync
+Remove-Item Env:GIT_CLEANUP_TEST_READS, Env:GIT_CONFIG_NOSYSTEM, Env:GIT_CONFIG_GLOBAL
 ```
 
 [추가 통합 테스트](../../tests/in_process.rs)는 Git 프로세스를 금지한 runner로 로컬 Scan을 검사합니다. 후보 OID·기준 판별 출처·제외 사유·오류 유무, 인덱스 내용·수정 시각, 원격 HEAD 질의, fallback, 서브모듈, 실행 전 상태 변경을 확인합니다.

@@ -61,10 +61,18 @@ impl<R: GitRunner> GitRunner for InProcessGitRunner<R> {
         if !path.is_dir() {
             return Err(CleanupError::RepositoryNotAccessible(path.to_path_buf()));
         }
-        let reader = GixRead::open(path)?;
+        let mut reader = GixRead::open(path)?;
         if let Some(reason) = reader.command_reason()? {
             log::debug!("using git commands for repository reads: {reason}");
             return Ok(Box::new(CommandRead::new(&self.process, path)));
+        }
+        if reader.has_filter_drivers() {
+            // filter driver는 추적 파일의 내용 비교에만 쓰인다. ref·병합·워크트리 조회는 그대로 두고
+            // 파일 상태 검사만 Git에 맡겨, Git for Windows가 기본으로 넣는 `filter.lfs.*`가
+            // 저장소 조회 전체를 Git 명령으로 바꾸지 않게 한다.
+            log::debug!("using git commands for worktree status: external filter configuration");
+            let process: &dyn GitRunner = &self.process;
+            reader.status = Some(CommandRead::new(process, path));
         }
         Ok(Box::new(reader))
     }
@@ -85,12 +93,14 @@ impl<R: GitRunner> GitRunner for InProcessGitRunner<R> {
 }
 
 /// 한 번의 읽기 작업에서만 사용하는 저장소 객체. plan이나 UI 상태에 저장하지 않는다.
-struct GixRead {
+struct GixRead<'a> {
     /// 읽기 전용 인터페이스 밖으로 노출하지 않는 라이브러리 저장소.
     repo: gix::Repository,
+    /// 파일 상태 검사를 Git 명령으로 처리할 때 쓰는 조회. filter driver가 설정된 저장소에서만 채운다.
+    status: Option<CommandRead<'a, dyn GitRunner + 'a>>,
 }
 
-impl GixRead {
+impl GixRead<'_> {
     /// 신뢰·설정을 엄격히 확인하며 연다. Git 설치 경로 탐색용 보조 process도 실행하지 않는다.
     fn open(path: &Path) -> Result<Self> {
         let options = gix::open::Options::default()
@@ -109,7 +119,7 @@ impl GixRead {
             )?;
         // 사용자 설정의 큰 캐시 값을 따르지 않는다. 동시 저장소 수만큼 peak가 늘기 때문이다.
         repo.object_cache_size(Some(1024 * 1024));
-        Ok(Self { repo })
+        Ok(Self { repo, status: None })
     }
 
     /// Git과의 일치를 확인하지 못했거나 외부 helper가 필요한 설정만 명시적으로 되돌린다.
@@ -131,9 +141,6 @@ impl GixRead {
                 return Ok(Some("nonstandard branch merge configuration"));
             }
         }
-        if config.plumbing().sections_by_name("filter").is_some() {
-            return Ok(Some("external filter configuration"));
-        }
         if config.string("core.fsmonitor").is_some() {
             return Ok(Some("filesystem monitor configuration"));
         }
@@ -153,6 +160,19 @@ impl GixRead {
             return Ok(Some("legacy grafts"));
         }
         Ok(None)
+    }
+
+    /// `filter.<driver>.*` 설정이 하나라도 있으면 `true`. 설정 출처(system·global·local)는 가리지 않는다.
+    ///
+    /// Git과 `gix`의 driver 실행·`required` 처리·실패 시 동작이 같은지 검증하지 않았으므로, 이 값이
+    /// `true`이면 파일 상태 검사만 Git 명령으로 처리한다. 실제 attributes가 driver를 참조하는지는
+    /// 보지 않는다. macro attribute·ignore된 `.gitattributes`까지 Git과 같게 판정해야 해서다.
+    fn has_filter_drivers(&self) -> bool {
+        self.repo
+            .config_snapshot()
+            .plumbing()
+            .sections_by_name("filter")
+            .is_some()
     }
 
     /// ref를 symbolic 여부와 실제 object 종류를 보존한 앱 타입으로 바꾼다.
@@ -194,7 +214,7 @@ impl GixRead {
     }
 }
 
-impl GitReadRepository for GixRead {
+impl GitReadRepository for GixRead<'_> {
     /// 라이브러리가 확인한 경로를 절대 경로로 반환하며 bare 저장소는 거부한다.
     fn identity(&mut self) -> Result<RepositoryIdentity> {
         let Some(workdir) = self.repo.workdir() else {
@@ -390,7 +410,11 @@ impl GitReadRepository for GixRead {
     }
 
     /// 전체 상태 iterator가 오류 없이 끝나야만 변경 없음으로 판단한다. 인덱스를 저장하지 않는다.
+    /// filter driver가 설정된 저장소는 Git 명령의 결과를 그대로 쓴다.
     fn is_clean(&mut self) -> Result<bool> {
+        if let Some(status) = &mut self.status {
+            return status.is_clean();
+        }
         let repo = &self.repo;
         let dirwalk = repo
             .dirwalk_options()

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! 실제 Git 저장소에서 인프로세스 조회의 판정·읽기 전용 동작·재검사를 대조한다.
+//!
+//! 조회 경로 선택은 사용자 global·system 설정에 따라 달라진다. 모든 test는
+//! [`common::rerun_with_isolated_git_config`]로 그 설정을 읽지 않는 process에서 실행한다.
 
 mod common;
 
@@ -60,6 +63,9 @@ fn assert_same_plan(left: &CleanupPlan, right: &CleanupPlan) {
 /// 공백·한글 경로와 보호·병합·symbolic·tag·dirty·locked 판정을 process 없이 대조한다.
 #[test]
 fn local_scan_matches_git_and_does_not_write_index() {
+    if common::rerun_with_isolated_git_config("local_scan_matches_git_and_does_not_write_index") {
+        return;
+    }
     let sandbox = Sandbox::new();
     let scenario = sandbox.scenario();
     sandbox.git(
@@ -115,6 +121,9 @@ fn local_scan_matches_git_and_does_not_write_index() {
 /// 저장된 원격 HEAD가 없을 때만 기존 Git 명령의 인증 경로로 질의한다.
 #[test]
 fn remote_head_query_keeps_existing_process_path() {
+    if common::rerun_with_isolated_git_config("remote_head_query_keeps_existing_process_path") {
+        return;
+    }
     let sandbox = Sandbox::new();
     let path = sandbox.clone_with_default("trunk", "원격 판별 저장소");
     sandbox.git(&path, &["remote", "set-head", "origin", "--delete"]);
@@ -140,6 +149,11 @@ fn remote_head_query_keeps_existing_process_path() {
 /// Scan 이후 변경된 ref·base·worktree 상태는 새 라이브러리 조회로 확인하고 남긴다.
 #[test]
 fn execution_reopens_repository_and_preserves_changed_targets() {
+    if common::rerun_with_isolated_git_config(
+        "execution_reopens_repository_and_preserves_changed_targets",
+    ) {
+        return;
+    }
     for change in ["base", "branch", "dirty", "locked", "symbolic"] {
         let sandbox = Sandbox::new();
         let scenario = sandbox.scenario();
@@ -202,31 +216,98 @@ fn execution_reopens_repository_and_preserves_changed_targets() {
     }
 }
 
-/// 외부 필터가 설정된 저장소는 보수적으로 Git 명령으로 조회하며 판정을 유지한다.
+/// Git for Windows 기본 설치가 system 설정에 넣는 값과 같은 LFS filter driver 설정.
+const LFS_FILTER_CONFIG: [(&str, &str); 4] = [
+    ("filter.lfs.clean", "git-lfs clean -- %f"),
+    ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+    ("filter.lfs.process", "git-lfs filter-process"),
+    ("filter.lfs.required", "true"),
+];
+
+/// LFS filter 설정이 없으면 Scan과 파일 상태 검사 모두 Git process 없이 끝난다.
+///
+/// 연결 워크트리가 있는 [`common::Scenario`]를 써서, Scan이 각 워크트리의 파일 상태까지 검사하는
+/// 경로를 지나도록 한다.
 #[test]
-fn configured_filters_use_command_reads() {
+fn repository_without_filter_drivers_reads_without_processes() {
+    if common::rerun_with_isolated_git_config(
+        "repository_without_filter_drivers_reads_without_processes",
+    ) {
+        return;
+    }
     let sandbox = Sandbox::new();
-    let path = sandbox.clone_with_default("trunk", "필터 미적용 파일 저장소");
-    sandbox.git(&path, &["config", "filter.custom.clean", "cat"]);
+    let scenario = sandbox.scenario();
+    let namespaces = default_namespaces();
+    let input = request(&scenario.work, &namespaces, &[]);
+    let expected = CleanupPlanner::new(&ProcessGitRunner::new())
+        .scan(&input)
+        .expect("command scan");
+    let actual = CleanupPlanner::new(&InProcessGitRunner::new(NoCommands))
+        .scan(&input)
+        .expect("gix scan without filters");
+    assert_same_plan(&expected, &actual);
+}
+
+/// LFS filter가 설정만 되어 있어도 ref·병합·워크트리 조회는 `gix`로 하고, 파일 상태 검사만
+/// `git status`로 처리한다. 계획은 Git 명령 조회와 같아야 한다.
+///
+/// `.gitattributes`에서 `filter=lfs`를 참조하지 않으므로 `git-lfs`가 설치되지 않은 장비에서도
+/// Git은 driver를 실행하지 않는다.
+#[test]
+fn filter_drivers_use_commands_only_for_worktree_status() {
+    if common::rerun_with_isolated_git_config(
+        "filter_drivers_use_commands_only_for_worktree_status",
+    ) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let scenario = sandbox.scenario();
+    for (key, value) in LFS_FILTER_CONFIG {
+        sandbox.git(&scenario.work, &["config", key, value]);
+    }
+    let namespaces = default_namespaces();
+    let input = request(&scenario.work, &namespaces, &[]);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let native = InProcessGitRunner::new(RecordingCommands(Arc::clone(&calls)));
-    let namespaces = default_namespaces();
-    let plan = CleanupPlanner::new(&native)
-        .scan(&request(&path, &namespaces, &[]))
-        .expect("fallback scan");
-    assert_eq!(plan.base.branch, "trunk");
-    assert!(
-        calls
-            .lock()
-            .expect("calls")
-            .iter()
-            .any(|command| command == "for-each-ref")
-    );
+    let expected = CleanupPlanner::new(&ProcessGitRunner::new())
+        .scan(&input)
+        .expect("command scan");
+    let actual = CleanupPlanner::new(&native)
+        .scan(&input)
+        .expect("scan with filter drivers");
+    assert_same_plan(&expected, &actual);
+    {
+        let calls = calls.lock().expect("calls");
+        assert!(!calls.is_empty(), "linked worktree status must use git");
+        assert!(
+            calls.iter().all(|command| command == "status"),
+            "only worktree status may use git: {calls:?}"
+        );
+    }
+    calls.lock().expect("calls").clear();
+    for (path, clean) in [
+        (&scenario.work, true),
+        (&scenario.wt_clean, true),
+        (&scenario.wt_dirty, false),
+        (&scenario.wt_staged, false),
+        (&scenario.wt_untracked, false),
+    ] {
+        assert_eq!(
+            worktree::is_clean(&native, path).expect("status with filter drivers"),
+            clean,
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(*calls.lock().expect("calls"), ["status"; 5]);
 }
 
 /// SHA-256과 packed ref에서도 같은 계획을 만들고 tag object를 커밋 ref로 오인하지 않는다.
 #[test]
 fn sha256_and_packed_refs_match_command_reads() {
+    if common::rerun_with_isolated_git_config("sha256_and_packed_refs_match_command_reads") {
+        return;
+    }
     let sandbox = Sandbox::new();
     let path = sandbox.root.join("SHA256 저장소");
     std::fs::create_dir(&path).expect("repository directory");
@@ -255,6 +336,10 @@ fn sha256_and_packed_refs_match_command_reads() {
 /// 내용은 그대로인 파일의 갱신과 하위 경로 조회에서도 저장소 전체를 정확히 검사한다.
 #[test]
 fn unchanged_content_and_subdirectory_status_match_git() {
+    if common::rerun_with_isolated_git_config("unchanged_content_and_subdirectory_status_match_git")
+    {
+        return;
+    }
     let sandbox = Sandbox::new();
     let path = sandbox.clone_with_default("trunk", "파일 시각 저장소");
     let directory = path.join("하위 폴더");
@@ -275,6 +360,9 @@ fn unchanged_content_and_subdirectory_status_match_git() {
 /// 서브모듈 안의 추적·미추적 변경과 사용자 ignore 설정도 기존 Git 결과와 일치해야 한다.
 #[test]
 fn submodule_status_matches_git_without_processes() {
+    if common::rerun_with_isolated_git_config("submodule_status_matches_git_without_processes") {
+        return;
+    }
     let sandbox = Sandbox::new();
     let module = sandbox.clone_with_default("trunk", "서브모듈 원본");
     let parent = sandbox.clone_with_default("trunk", "서브모듈 부모");
@@ -304,6 +392,9 @@ fn submodule_status_matches_git_without_processes() {
 /// reftable은 라이브러리의 files ref 조회를 쓰지 않고 Git 명령으로 처리한다.
 #[test]
 fn reftable_uses_command_reads() {
+    if common::rerun_with_isolated_git_config("reftable_uses_command_reads") {
+        return;
+    }
     let sandbox = Sandbox::new();
     let path = sandbox.root.join("reftable 저장소");
     std::fs::create_dir(&path).expect("repository directory");
@@ -331,6 +422,9 @@ fn reftable_uses_command_reads() {
 /// sparse checkout은 지원 여부가 불확실한 상태 판정을 섞지 않고 Git 명령을 사용한다.
 #[test]
 fn sparse_checkout_uses_command_reads() {
+    if common::rerun_with_isolated_git_config("sparse_checkout_uses_command_reads") {
+        return;
+    }
     let sandbox = Sandbox::new();
     let path = sandbox.clone_with_default("trunk", "sparse 저장소");
     sandbox.git(
@@ -346,6 +440,9 @@ fn sparse_checkout_uses_command_reads() {
 /// upstream의 축약·복수 merge 설정과 fetch mapping 누락도 Git 결과와 같아야 한다.
 #[test]
 fn upstream_configuration_matches_git() {
+    if common::rerun_with_isolated_git_config("upstream_configuration_matches_git") {
+        return;
+    }
     for change in ["normal", "short", "multiple", "no-fetch"] {
         let sandbox = Sandbox::new();
         let path = sandbox.clone_with_default("trunk", "upstream 설정 저장소");

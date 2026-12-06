@@ -34,7 +34,7 @@ Git 경로 설정이 Auto이면 로컬 조회에 `gix 0.90.0`을 사용합니다
 
 ## Git 명령으로 처리하는 경우
 
-reftable, sparse checkout/index, 외부 필터 설정, fsmonitor, partial clone, 기존 grafts, 축약되거나 여러 개인 `branch.*.merge` 설정은 해당 저장소를 열 때 Git 명령 조회로 전환합니다. Custom Git 또는 `GIT_DIR` 지정도 Git 명령을 사용합니다. 권한·손상 오류를 기능 미지원으로 숨기지는 않습니다.
+reftable, sparse checkout/index, fsmonitor, partial clone, 기존 grafts, 축약되거나 여러 개인 `branch.*.merge` 설정은 해당 저장소를 열 때 Git 명령 조회로 전환합니다. `filter.<driver>.*` 설정이 있으면 파일 상태 검사만 `git status`로 처리하고 ref·병합·워크트리 조회는 gix를 그대로 씁니다. Git for Windows가 system 설정에 기본으로 넣는 `filter.lfs.*` 때문에 Windows 장비 대부분이 여기에 해당합니다. [측정과 결정 근거](windows-filter-results-2026-12-04.md) Custom Git 또는 `GIT_DIR` 지정도 Git 명령을 사용합니다. 권한·손상 오류를 기능 미지원으로 숨기지는 않습니다.
 
 건강한 일반 저장소에서 로컬 원격 HEAD를 사용하는 Scan은 Git 실행 **0회**입니다. 같은 입력을 Git 명령으로 조회하면 저장소당 `6 + S`회이며, `S`는 파일 상태를 검사하는 연결된 워크트리 수입니다. 네트워크 질의·미지원 설정·실제 삭제 명령은 별도입니다. 실행 횟수 감소가 곧 같은 비율의 시간 단축을 뜻하지는 않습니다.
 

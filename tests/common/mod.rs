@@ -20,15 +20,86 @@ use git_cleanup_tray::git::default_branch::BaseBranchQuery;
 use git_cleanup_tray::git::repository::RepositoryId;
 
 /// 같은 안전 테스트를 Git 명령과 라이브러리로 각각 실행한다. 기본은 기존 Git 명령이다.
+///
+/// `GIT_CLEANUP_TEST_READS=gix`일 때는 사용자 global·system Git 설정을 읽지 않는 환경이어야 한다.
+/// 그 설정에 `filter.lfs.*`(Git for Windows 기본 설치) 같은 값이 있으면 일부 조회가 Git 명령으로
+/// 바뀌어, 장비마다 검증하는 경로가 달라지기 때문이다.
+///
+/// # Panics
+///
+/// gix 모드인데 `GIT_CONFIG_NOSYSTEM`·`GIT_CONFIG_GLOBAL`이 없거나, 환경 변수로 Git 설정을
+/// 주입(`GIT_CONFIG_COUNT`·`GIT_CONFIG_PARAMETERS`)하고 있으면 실행 방법과 함께 panic한다.
 #[must_use]
 pub fn test_runner() -> git_cleanup_tray::git::in_process::InProcessGitRunner {
     use git_cleanup_tray::git::in_process::InProcessGitRunner;
     use git_cleanup_tray::git::runner::ProcessGitRunner;
     if std::env::var_os("GIT_CLEANUP_TEST_READS").is_some_and(|value| value == "gix") {
+        let isolated = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some()
+            && std::env::var_os("GIT_CONFIG_GLOBAL").is_some()
+            && std::env::var_os("GIT_CONFIG_COUNT").is_none()
+            && std::env::var_os("GIT_CONFIG_PARAMETERS").is_none();
+        assert!(
+            isolated,
+            "GIT_CLEANUP_TEST_READS=gix needs isolated git config: set GIT_CONFIG_NOSYSTEM=1 and \
+             GIT_CONFIG_GLOBAL=<empty file> (see docs/in-process-git/migration-plan.md)"
+        );
         InProcessGitRunner::default()
     } else {
         InProcessGitRunner::commands_only(ProcessGitRunner::new())
     }
+}
+
+/// 격리된 설정으로 다시 실행된 test process임을 표시하는 환경 변수.
+const ISOLATED_CONFIG_MARKER: &str = "GIT_CLEANUP_TEST_ISOLATED_CONFIG";
+
+/// 테스트 대상 코드까지 사용자 global·system Git 설정을 읽지 않도록 같은 test를 격리된 process로 다시 실행한다.
+///
+/// [`Sandbox::git`]은 fixture 명령만 격리한다. 테스트 대상인 `gix` 조회와 `ProcessGitRunner`는 test
+/// process의 환경을 그대로 쓰므로, Git for Windows가 system 설정에 기본으로 넣는 `filter.lfs.*`
+/// 같은 값 때문에 의도와 다른 조회 경로로 빠진다. 환경 변수는 process 단위라 test thread 안에서
+/// 바꿀 수 없어서(`set_var`는 다른 test thread와 경합한다) test binary를 다시 실행한다.
+///
+/// 이미 격리된 process 안이면 `false`를 반환해 test 본문을 실행하게 한다. 그 밖에는 자식 process에서
+/// `test`만 실행하고 결과를 확인한 뒤 `true`를 반환한다. 호출한 test는 `true`이면 바로 끝낸다.
+///
+/// # Panics
+///
+/// 자식 process를 띄우지 못하거나, 자식 test가 실패했거나, 이름이 맞지 않아 test가 정확히 하나
+/// 실행되지 않았으면 자식 출력과 함께 panic한다.
+#[must_use]
+pub fn rerun_with_isolated_git_config(test: &str) -> bool {
+    if std::env::var_os(ISOLATED_CONFIG_MARKER).is_some() {
+        return false;
+    }
+    let dir = tempfile::tempdir().expect("isolated config dir");
+    let config = dir.path().join("empty-gitconfig");
+    std::fs::write(&config, "").expect("create empty gitconfig");
+    let output = Command::new(std::env::current_exe().expect("test executable"))
+        .args([test, "--exact"])
+        .env(ISOLATED_CONFIG_MARKER, "1")
+        // `GIT_CONFIG_GLOBAL`은 `~/.gitconfig`와 XDG 설정을 모두 대신한다. Git과 `gix` 모두 따른다.
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // 환경 변수로 주입하는 설정도 테스트 결과에 섞이지 않게 지운다.
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .output()
+        .expect("rerun test with isolated git config");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // libtest가 출력을 잡아 두었다가 실패한 test에서만 보여 준다.
+    print!("{stdout}");
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "isolated `{test}` failed: {}",
+        output.status
+    );
+    // 이름이 틀리면 libtest는 test 0개로 성공하므로 정확히 하나가 실행됐는지 확인한다.
+    assert!(
+        stdout.contains("test result: ok. 1 passed;"),
+        "isolated `{test}` did not run exactly one test"
+    );
+    true
 }
 
 /// test 하나가 쓰는 임시 directory. drop될 때 통째로 지워진다.
