@@ -51,6 +51,15 @@ gix = { version = "0.90.0", default-features = false, features = [
     "sha1",
     "sha256",
     "pack-cache-lru-static",
+    # 프로토타입: fetch를 gix로 처리한다. HTTP 백엔드는 아래 `ureq` 어댑터를 직접 연결한다.
+    "blocking-network-client",
+] }
+# 프로토타입: gix가 정의한 HTTP 백엔드 trait(`Http`)만 쓴다. curl·reqwest 백엔드는 켜지 않는다.
+gix-transport = { version = "0.62.0", default-features = false, features = ["http-client"] }
+# 프로토타입: 동기 HTTP client. tokio 없이 동작하고, TLS는 OS(schannel/Security.framework)에 맡긴다.
+ureq = { version = "3.6.0", default-features = false, features = [
+    "native-tls-no-default",
+    "win-system-proxy",
 ] }
 
 [target.'cfg(windows)'.dependencies]

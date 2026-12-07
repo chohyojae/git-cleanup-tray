@@ -122,6 +122,8 @@ cargo build --release     # 성능·크기에 영향을 주는 변경일 때
 | 자동 시작 (Windows만) | `winreg` 0.56.0 | `HKCU\...\Run` 값 하나만 쓴다. `auto-launch`(2026-01, 약 280만)보다 최근 release이고 사용자가 많다 (약 4,900만). macOS는 LaunchAgent plist를 직접 쓴다 |
 | test 임시 폴더 | `tempfile` 3.27.0 | 사실상 표준 |
 | 로컬 Git 조회 | `gix` 0.90.0 | 저장소·ref·병합 관계·워크트리·파일 상태를 인프로세스로 조회한다. 기본 기능과 내부 병렬화를 끄고 저장소별 동시 실행 수는 앱이 관리한다. object cache는 저장소당 1MiB로 제한하고 작업 후 버린다. 삭제·네트워크는 기존 Git 명령을 유지한다 (2026-11-09) |
+| gix fetch HTTP trait (프로토타입) | `gix-transport` 0.62.0 | gix의 `blocking-network-client`와 함께 백엔드 없는 `http-client`만 켠다. 앱 최신화에는 아직 연결하지 않았다 ([측정](docs/in-process-git/fetch-prototype-2026-12-07.md), 2026-12-07) |
+| gix fetch HTTP 백엔드 (프로토타입) | `ureq` 3.6.0 | 동기 방식이라 tokio가 필요 없고(`reqwest`는 내부 runtime thread), C 빌드가 없다(`curl`). 2026-12 release, 최근 다운로드 약 1억. TLS는 native-tls로 OS 인증서 저장소를 쓴다 |
 
 ## 6. 안전 불변조건 (설정으로 끌 수 없음)
 
