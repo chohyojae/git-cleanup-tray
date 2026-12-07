@@ -21,6 +21,10 @@ pub enum AppCommand {
     UpdateAll,
     /// 저장소 하나 fetch와 로컬 브랜치 최신화.
     UpdateRepository(RepositoryId),
+    /// enabled 저장소 전체 최신화 → 재검사 → 사용자 확인 → 정리와 Force Update.
+    UpdateCleanAll,
+    /// 저장소 하나 최신화 → 재검사 → 사용자 확인 → 정리와 Force Update.
+    UpdateCleanRepository(RepositoryId),
     /// 진행 중인 Scan / Clean / Update 취소. 이미 시작한 저장소까지 끝내고 멈춘다.
     CancelJob,
     /// 폴더를 골라 저장소로 등록.

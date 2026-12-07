@@ -20,6 +20,7 @@ use crate::git::default_branch::BaseBranchQuery;
 use crate::git::in_process::InProcessGitRunner;
 use crate::git::repository::{self, RepositoryId};
 use crate::git::runner::ProcessGitRunner;
+use crate::git::sync::{self, DirtyWorktree};
 use crate::jobs::batch::{self, PlanTotals, ResultTotals};
 use crate::jobs::cancellation::CancellationToken;
 use crate::platform;
@@ -120,6 +121,22 @@ pub struct PendingCleanup {
     pub names: Vec<(RepositoryId, String)>,
     /// Scan 때 쓴 git 실행 파일 설정. 실행도 같은 git으로 한다.
     pub git_executable: Option<PathBuf>,
+    /// 최신화하지 못한 dirty worktree. 확인 창에서는 체크하지 않은 상태로 보여주고, 확인 뒤에는
+    /// 사용자가 고른 것만 남는다. 정리 계획이 없는 저장소의 항목도 들어간다.
+    pub updates: Vec<ForceUpdate>,
+}
+
+/// 확인 창에서 고를 수 있는 Force Update 대상.
+///
+/// 정리 계획이 없는 저장소도 실행할 수 있도록 저장소 경로를 함께 들고 있다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForceUpdate {
+    /// 대상 저장소.
+    pub repository_id: RepositoryId,
+    /// 등록된 저장소 경로. Git 명령을 실행할 위치다.
+    pub repository_path: PathBuf,
+    /// 변경을 버리고 갱신할 worktree.
+    pub worktree: DirtyWorktree,
 }
 
 /// 상세 화면 항목 하나.
@@ -257,6 +274,7 @@ pub fn scan(
             plans,
             names,
             git_executable: settings.git_executable,
+            updates: Vec::new(),
         },
         confirm_clean_all: settings.confirm_clean_all,
         finished_at: now_secs(),
@@ -391,13 +409,16 @@ pub struct CleanReport {
     pub summaries: Vec<(RepositoryId, SummaryOutcome)>,
     /// 사용자가 취소해 일부 저장소를 실행하지 않았으면 `true`.
     pub cancelled: bool,
+    /// 변경을 버리고 fast-forward한 worktree 수 (Force Update).
+    pub force_updated: usize,
     /// 실행이 끝난 시각.
     pub finished_at: u64,
 }
 
 /// worker thread: 확인된 계획을 저장소별로 동시에 실행하고, 결과를 입력 순서로 요약해 이력에 남긴다.
 ///
-/// 이력 저장 실패는 정리 결과에 영향을 주지 않으므로 로그만 남긴다.
+/// 사용자가 고른 Force Update를 먼저 실행한 뒤 정리한다. 이력 저장 실패는 정리 결과에 영향을 주지
+/// 않으므로 로그만 남긴다.
 #[must_use]
 pub fn clean(
     pending: &PendingCleanup,
@@ -422,14 +443,24 @@ pub(super) fn clean_in(
             .map_or("?", |(_, name)| name.as_str())
     };
     let runner = runner_for(pending.git_executable.as_deref());
+    let mut problems = Vec::new();
+    let mut summaries = Vec::with_capacity(pending.plans.len() + pending.updates.len());
+    let forced = force_update_all(&runner, pending, cancel, progress, &mut problems);
     let results = batch::clean_all(&runner, &pending.plans, cancel, &mut |p| {
         let name = name_of(Some(p.repository_id));
         progress(format!("Cleaning {} of {}: {name}", p.index + 1, p.total));
     });
     let finished_at = now_secs();
 
-    let mut problems = Vec::new();
-    let mut summaries = Vec::with_capacity(results.len());
+    // 정리 계획이 없는 저장소는 Force Update 결과를 줄 요약으로 쓴다. 정리한 저장소는 정리 결과가 덮는다.
+    for (id, outcome) in &forced.summaries {
+        if !results
+            .iter()
+            .any(|result| result.repository_id == Some(*id))
+        {
+            summaries.push((*id, outcome.clone()));
+        }
+    }
     let mut history = Vec::with_capacity(results.len());
     for result in &results {
         let name = name_of(result.repository_id);
@@ -470,13 +501,110 @@ pub(super) fn clean_in(
         .iter()
         .filter(|plan| plan.removable_count() > 0)
         .count();
+    let mut totals = ResultTotals::from_results(&results);
+    totals.skipped += forced.skipped;
+    totals.errors += forced.errors;
     CleanReport {
-        totals: ResultTotals::from_results(&results),
+        totals,
         problems,
         summaries,
-        cancelled: results.len() < planned,
+        cancelled: results.len() < planned || forced.attempted < pending.updates.len(),
+        force_updated: forced.updated,
         finished_at,
     }
+}
+
+/// [`force_update_all`]의 결과 합계.
+#[derive(Debug, Default)]
+struct ForceUpdateTotals {
+    /// 실행을 시작한 대상 수. 취소되면 전체보다 적다.
+    attempted: usize,
+    /// 변경을 버리고 fast-forward한 worktree 수.
+    updated: usize,
+    /// 상태가 바뀌어 아무것도 버리지 않은 대상 수.
+    skipped: usize,
+    /// Git 실행 오류 수.
+    errors: usize,
+    /// 저장소별 결과. 등록 순서와 상관없이 처음 나온 순서다.
+    summaries: Vec<(RepositoryId, SummaryOutcome)>,
+}
+
+/// 사용자가 확인 창에서 고른 Force Update를 순서대로 실행한다.
+///
+/// 사용자가 하나씩 고른 대상이라 수가 적고, 네트워크 없이 로컬 파일만 바꾸므로 동시에 실행하지 않는다.
+/// 같은 저장소의 worktree를 동시에 바꾸지 않는다는 규칙도 따로 신경 쓸 필요가 없다. 취소되면 남은
+/// 대상을 시작하지 않는다.
+fn force_update_all(
+    runner: &InProcessGitRunner,
+    pending: &PendingCleanup,
+    cancel: &CancellationToken,
+    progress: ProgressSink<'_>,
+    problems: &mut Vec<String>,
+) -> ForceUpdateTotals {
+    let mut totals = ForceUpdateTotals::default();
+    let total = pending.updates.len();
+    for (index, update) in pending.updates.iter().enumerate() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        totals.attempted += 1;
+        let name = pending
+            .names
+            .iter()
+            .find(|(id, _)| *id == update.repository_id)
+            .map_or("?", |(_, name)| name.as_str());
+        progress(format!(
+            "Discarding changes and updating {} of {total}: {name}",
+            index + 1
+        ));
+        let branch = update.worktree.branch_name();
+        let (updated, skipped, errors) =
+            match sync::force_update(runner, &update.repository_path, &update.worktree) {
+                Ok(None) => {
+                    log::info!("force updated a worktree in {}", update.repository_id.0);
+                    (1, 0, 0)
+                }
+                Ok(Some(reason)) => {
+                    push_problem(problems, name, format_args!("{branch} skipped ({reason})"));
+                    (0, 1, 0)
+                }
+                Err(error) => {
+                    push_problem(problems, name, format_args!("{branch}: {error}"));
+                    (0, 0, 1)
+                }
+            };
+        totals.updated += updated;
+        totals.skipped += skipped;
+        totals.errors += errors;
+        match totals
+            .summaries
+            .iter_mut()
+            .find(|(id, _)| *id == update.repository_id)
+        {
+            Some((
+                _,
+                SummaryOutcome::Updated {
+                    updated: u,
+                    skipped: s,
+                    errors: e,
+                },
+            )) => {
+                *u += updated;
+                *s += skipped;
+                *e += errors;
+            }
+            Some(_) => {}
+            None => totals.summaries.push((
+                update.repository_id,
+                SummaryOutcome::Updated {
+                    updated,
+                    skipped,
+                    errors,
+                },
+            )),
+        }
+    }
+    totals
 }
 
 /// 등록 저장소 목록 변경 요청.

@@ -74,8 +74,8 @@ cargo build --release     # 성능·크기에 영향을 주는 변경일 때
 - 메인 창은 Open 시점에 만들고, 닫으면 숨기지 말고 instance를 drop한다 (`app::show_main_window` 참고). 단, 같은 process 안에서는 drop해도 renderer·폰트·힙 단편화가 남아 메모리가 돌아오지 않는다 (창을 열었다 닫은 뒤 37MB 측정). GUI를 별도 process로 분리하는 구조 변경을 검토 중이다.
 - worker thread를 상주시키지 않는다. 작업 요청 시 생성하고 끝나면 종료한다. thread pool, async runtime(tokio 등)을 들이지 않는다.
 - Scan 결과, 이력 등 큰 데이터를 메모리에 계속 들고 있지 않는다. 화면에 필요한 요약만 남기고 상세는 필요할 때 다시 만든다. 이력은 최근 100건으로 제한한다.
-- 저장소 줄 작업(Scan, Details, Clean, Update)과 Scan All은 같은 저장소별 대기 목록(`jobs::queue::RepositoryQueue`)을 사용하고 CPU 수에 따라 기본 2~4개까지 동시에 실행한다. 한 저장소에는 종류와 상관없이 작업 하나만 두므로, 다른 저장소의 버튼은 막지 않고 작업 중인 줄의 버튼만 막는다. 완료 이벤트가 오면 다음 대기 항목을 시작하며, 취소하면 대기 항목을 버리고 실행 중인 worker를 회수한다. 확인 창이 하나라 Clean 흐름은 한 번에 하나만 진행하고, 목록·설정 저장도 하나씩 실행한다. 저장소 하나의 결과로 화면 목록 전체를 덮지 않는다 (PLAN 12장 저장소 줄 작업).
-- Clean All, Update All, 주기 실행은 worker 하나 안에서 서로 다른 저장소를 같은 한도(`jobs::queue::repository_parallelism`)로 동시에 처리한다 (`jobs::parallel::map_bounded`). 이 전체 작업은 줄 작업·저장 작업이 없을 때만 시작하고, 실행 중에는 다른 작업을 받지 않는다. thread는 작업 동안만 만들고 끝나면 모두 회수한다. 한 저장소 안의 삭제·갱신은 순서대로 하고, 같은 저장소를 가리키는 작업 둘을 동시에 실행하지 않는다. 진행 알림은 worker thread가 아니라 호출한 thread에서만 보낸다.
+- 저장소 줄 작업(Scan, Details, Clean, Update, Update & Clean)과 Scan All은 같은 저장소별 대기 목록(`jobs::queue::RepositoryQueue`)을 사용하고 CPU 수에 따라 기본 2~4개까지 동시에 실행한다. 한 저장소에는 종류와 상관없이 작업 하나만 두므로, 다른 저장소의 버튼은 막지 않고 작업 중인 줄의 버튼만 막는다. 완료 이벤트가 오면 다음 대기 항목을 시작하며, 취소하면 대기 항목을 버리고 실행 중인 worker를 회수한다. 확인 창이 하나라 Clean 흐름은 한 번에 하나만 진행하고, 목록·설정 저장도 하나씩 실행한다. 저장소 하나의 결과로 화면 목록 전체를 덮지 않는다 (PLAN 12장 저장소 줄 작업).
+- Clean All, Update All, Update & Clean All, 주기 실행은 worker 하나 안에서 서로 다른 저장소를 같은 한도(`jobs::queue::repository_parallelism`)로 동시에 처리한다 (`jobs::parallel::map_bounded`). 이 전체 작업은 줄 작업·저장 작업이 없을 때만 시작하고, 실행 중에는 다른 작업을 받지 않는다. thread는 작업 동안만 만들고 끝나면 모두 회수한다. 한 저장소 안의 삭제·갱신은 순서대로 하고, 같은 저장소를 가리키는 작업 둘을 동시에 실행하지 않는다. 진행 알림은 worker thread가 아니라 호출한 thread에서만 보낸다. 사용자가 고른 Force Update는 수가 적고 로컬 파일만 바꾸므로 정리 전에 순서대로 실행한다.
 - 기준값(2026-11-02, macOS, profiling build, tray only): CPU 0%, physical footprint 14.1MB (Phase 3 시점 약 16MB). 참고로 Slint 없이 AppKit `NSStatusItem`만 띄운 최소 앱도 12.7MB이며, 이 값이 macOS 트레이 앱의 하한이다. 변경 후 이 값이 눈에 띄게 늘면 원인을 찾아 PR에 적는다.
 - 측정: `cargo build --profile profiling` 후 `vmmap --summary <pid> | grep "Physical footprint"`. 할당 위치는 `MallocStackLogging=lite`로 실행하고 `malloc_history <pid> -allBySize`로 본다.
 
@@ -133,12 +133,15 @@ PLAN 8, 15, 24장의 요약. 이 규칙을 약화하는 변경은 하지 않는�
 - 로컬 조회는 `GitRunner::open_read`가 제공하는 `git::read::GitReadRepository`만 사용한다. 기본은 `gix`이며 raw 저장소·ref store·쓰기 API를 `git/` 밖에 노출하지 않는다. Custom Git, `GIT_DIR` 지정, fsmonitor·sparse·partial clone·grafts·ref 저장 방식·비표준 upstream 설정은 Git 명령 조회로 처리한다. `filter.<driver>.*` 설정이 있으면 파일 상태 검사(`is_clean`)만 Git 명령으로 처리한다 (Git for Windows 기본 `filter.lfs.*`, 2026-12-04). 권한·손상 오류를 fallback이나 변경 없음으로 숨기지 않는다.
 - shell command string을 만들지 않는다. executable과 argument를 분리해서 넘기고, branch 이름·path 앞에는 `--`를 둔다.
 - `git::guard`가 `branch -D/-f/--force`, `branch -r`, `worktree remove --force`, `push`, `reset`, `clean`, `stash`, `refs/remote/*` 밖이거나 `--no-deref` 없는 `update-ref -d`를 차단한다. Git은 long option 앞부분(`--forc`)도 받아들이므로 guard도 앞부분 일치로 판별한다. guard를 우회하거나 완화하지 않는다.
-- 강제 삭제의 유일한 예외는 사용자가 Clean 확인 창에서 항목별로 직접 체크한 dirty worktree와 merge되지 않은 branch다 (PLAN 8.5, 2026-11-17 사용자 결정). `git worktree remove --force -- <path>`와 `git branch -D -- <branch>` 두 형태만 `guard::UserApprovedForce` → `GitRunner::run_approved`로 내보낸다. 이 경로를 executor의 `approved_force` 처리 밖에서 쓰지 않고, 형태를 늘리지 않는다. 주기 정리와 확인을 끈 Clean All은 `approved_force`를 채우지 않는다.
+- 강제 명령의 예외는 사용자가 확인 창에서 항목별로 직접 체크한 대상뿐이다.
+  - 강제 삭제 (PLAN 8.5, 2026-11-17 사용자 결정): dirty worktree와 merge되지 않은 branch. `git worktree remove --force -- <path>`, `git branch -D -- <branch>`. executor의 `approved_force` 처리에서만 쓴다.
+  - Force Update (PLAN 8.6, 2026-12-07 사용자 결정): 최신화에서 건너뛴 dirty worktree. `git reset --hard --quiet --no-recurse-submodules HEAD`, `git clean --force -d --quiet`로 변경을 버린 뒤 일반 fast-forward를 한다. `git::sync::force_update`에서만 쓴다. ignored 파일(`-x`)과 로컬 commit은 버리지 않는다.
+  - 네 형태만 `guard::UserApprovedForce` → `GitRunner::run_approved`로 내보낸다. 형태를 늘리지 않는다. 주기 실행과 확인을 끈 Clean All은 `approved_force`와 Force Update 후보를 쓰지 않는다.
 - 그 밖의 force 삭제, remote branch 삭제, 자동 stash, worktree 폴더 직접 삭제 기능을 만들지 않는다. `.git` 내부 파일을 직접 수정하지 않는다.
 - `refs/remote/*`(정리 대상)와 `refs/remotes/*`(절대 정리 안 함) 판별은 `git::refs`의 함수만 쓴다. 문자열 `starts_with`를 여기저기 새로 쓰지 않는다.
 - base branch 이름을 추측하지 않는다 (`main`/`master` 하드코딩 금지).
 - planner는 아무것도 바꾸지 않는다. executor는 mutation 직전에 대상마다 상태를 다시 확인하고, 바뀌었으면 `SkipReason::StateChanged`로 넘긴다.
-- 정리는 locked, main worktree를 건드리지 않는다. dirty worktree와 merge되지 않은 branch는 사용자가 확인 창에서 직접 고른 것만 지우고, 고르지 않으면 건드리지 않는다. 최신화는 dirty/locked worktree를 건드리지 않고, clean main worktree는 `merge --ff-only --no-autostash`로 갱신할 수 있다.
+- 정리는 locked, main worktree를 건드리지 않는다. dirty worktree와 merge되지 않은 branch는 사용자가 확인 창에서 직접 고른 것만 지우고, 고르지 않으면 건드리지 않는다. 최신화는 locked worktree와 진행 중인 Git 작업이 있는 worktree를 건드리지 않고, clean main worktree는 `merge --ff-only --no-autostash`로 갱신할 수 있다. dirty worktree는 사용자가 확인 창에서 고른 것만 Force Update한다.
 - Phase 2(safety test)가 끝나기 전에는 UI의 Clean 버튼을 executor에 연결하지 않는다.
 
 ## 7. 테스트
@@ -146,7 +149,7 @@ PLAN 8, 15, 24장의 요약. 이 규칙을 약화하는 변경은 하지 않는�
 - 순수 parsing·판정 로직은 같은 파일의 `#[cfg(test)] mod tests`에 unit test를 둔다.
 - Git 동작은 `tests/`에서 `tempfile`로 실제 임시 저장소를 만들어 검증한다. mock만으로 끝내지 않는다.
 - 모든 Git 관련 test에 공백·한글 경로 케이스를 최소 하나 포함한다.
-- 안전 불변조건을 건드리는 변경은 `tests/destructive_guards.rs` 또는 race-condition test(Scan 후 Execute 전에 상태 변경)를 함께 추가한다. 사용자가 고른 강제 삭제는 `tests/force_cleanup.rs`에서 검증한다.
+- 안전 불변조건을 건드리는 변경은 `tests/destructive_guards.rs` 또는 race-condition test(Scan 후 Execute 전에 상태 변경)를 함께 추가한다. 사용자가 고른 강제 삭제는 `tests/force_cleanup.rs`, Force Update는 `tests/force_update.rs`에서 검증한다.
 - test는 사용자의 실제 저장소나 전역 Git 설정을 건드리지 않는다. 필요하면 `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`으로 격리한다.
 
 ## 8. 플랫폼
@@ -171,5 +174,5 @@ PLAN 8, 15, 24장의 요약. 이 규칙을 약화하는 변경은 하지 않는�
 - 문서보다 동작하는 Git core와 자동화 test를 먼저 만든다.
 
 - 저장소 추가는 native 폴더 다중 선택과 메인 창 외부 드롭을 지원한다. 입력한 폴더만 검증하며 하위 저장소를 재귀 검색하지 않는다. 같은 common Git directory는 한 번만 등록하고, 정상 항목을 일괄 저장한다. 다른 작업 중 들어온 드롭은 메모리 대기 목록에 보관했다가 작업 완료 후 처리한다.
-- 최신화는 등록된 remote를 fetch하고 upstream이 있는 로컬 브랜치만 fast-forward한다. prune, tag 갱신, 자동 stash, rebase, merge commit을 만들지 않는다. fetch/갱신 오류가 있는 저장소는 해당 주기에서 정리하지 않는다. 주기 실행은 기본 OFF이며, 1~10080분 간격으로 사용자가 미리 동의한 최신화 → Scan → Clean을 확인 창 없이 실행한다. `config.json`의 `maintenance_interval_minutes`가 `null`이거나 없으면 OFF다.
+- 최신화는 등록된 remote를 fetch하고 upstream이 있는 로컬 브랜치만 fast-forward한다. prune, tag 갱신, 자동 stash, rebase, merge commit을 만들지 않는다. Update & Clean은 최신화 → 재검사 → 확인 창 → 실행을 한 흐름으로 하며 항상 확인 창을 띄운다 (PLAN 12장). fetch/갱신 오류가 있는 저장소는 해당 주기에서 정리하지 않는다. 주기 실행은 기본 OFF이며, 1~10080분 간격으로 사용자가 미리 동의한 최신화 → Scan → Clean을 확인 창 없이 실행한다. `config.json`의 `maintenance_interval_minutes`가 `null`이거나 없으면 OFF다.
 - 외부 드롭은 Slint의 `unstable-winit-030` 창 이벤트 API를 사용한다. 업데이트 시 Windows Explorer와 macOS Finder의 다중 폴더 드롭을 확인한다. 드롭을 모으는 timer와 사용자가 켠 주기 작업 timer는 일회성으로 예약하며 idle polling은 하지 않는다.

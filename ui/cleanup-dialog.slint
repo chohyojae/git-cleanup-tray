@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Clean All 확인과 결과를 보여주는 dialog (PLAN 12, 13장).
+// Clean·Update & Clean·Force Update 확인과 결과를 보여주는 dialog (PLAN 12, 13장).
 // 같은 창이 확인 → 실행 중 → 결과 순서로 바뀐다. Rust 쪽에서 필요할 때만 만들고 닫으면 drop한다.
-// 확인 단계에서는 정리할 항목을 체크박스 목록으로 보여주고, 체크한 항목만 정리한다.
+// 확인 단계에서는 정리하거나 변경을 버리고 갱신할 항목을 체크박스 목록으로 보여주고, 체크한 항목만 실행한다.
 
 import { CheckBox, ScrollView, ListView, Palette } from "std-widgets.slint";
 import { CleanupItem } from "components/types.slint";
@@ -47,8 +47,14 @@ export component CleanupDialog inherits Window {
     in property <string> heading;
     // confirm 단계의 체크박스 목록. 체크 상태는 사용자가 바꾸고 Rust가 확인 시점에 읽는다.
     in property <[CleanupItem]> items;
-    // 체크한 항목 중 커밋하지 않은 변경이나 merge되지 않은 commit을 잃는 항목 수.
+    // 체크한 항목 중 커밋하지 않은 변경, untracked 파일, merge되지 않은 commit을 잃는 항목 수.
     in property <int> forced;
+    // 변경을 버리고 갱신할(또는 갱신한) worktree 수 (Force Update).
+    in property <int> updates;
+    // Force Update 후보나 결과가 있으면 숫자 칸을 보여준다. 일반 Clean에서는 숨긴다.
+    in property <bool> has-updates;
+    // 모든 줄이 체크되어 있으면 `true`. Rust가 체크 상태가 바뀔 때마다 맞춘다.
+    in-out property <bool> all-selected;
     // confirm 단계에서는 체크한 항목 기준 삭제 예정 수, done 단계에서는 실제 처리 수.
     in property <int> repositories;
     // 삭제할 또는 삭제한 worktree 수.
@@ -70,12 +76,14 @@ export component CleanupDialog inherits Window {
     callback confirmed();
     // 체크 상태가 바뀌었다. Rust가 숫자와 경고를 다시 계산한다.
     callback selection-changed();
+    // "Select all" 체크박스. Rust가 모든 줄의 체크 상태를 바꾼 뒤 숫자를 다시 계산한다.
+    callback select-all(bool);
     // confirm 단계 Cancel 또는 done 단계 Close 버튼. 창 닫기와 같은 처리를 한다.
     callback dismissed();
     // running 단계 Cancel 버튼. 진행 중인 저장소까지 끝내고 멈춘다.
     callback cancel-run();
 
-    title: "Clean All";
+    title: root.has-updates ? "Clean and Update" : "Clean All";
     preferred-width: 600px;
     preferred-height: root.stage == DialogStage.confirm ? 700px
         : root.problems.length > 0 ? 520px : 360px;
@@ -103,9 +111,9 @@ export component CleanupDialog inherits Window {
                             wrap: word-wrap;
                         }
                         MutedText {
-                            text: root.stage == DialogStage.confirm ? "Review the items selected for cleanup."
-                                : root.stage == DialogStage.running ? "Cleanup is in progress."
-                                : "Cleanup results";
+                            text: root.stage == DialogStage.confirm ? "Review the selected items."
+                                : root.stage == DialogStage.running ? "Work is in progress."
+                                : "Results";
                             wrap: word-wrap;
                         }
                     }
@@ -125,6 +133,10 @@ export component CleanupDialog inherits Window {
                                 SummaryMetric { label: "Worktrees"; count: root.worktrees; }
                                 SummaryMetric { label: "Local branches"; count: root.branches; }
                                 SummaryMetric { label: "Custom refs"; count: root.custom-refs; }
+                                if root.has-updates: SummaryMetric {
+                                    label: "Force updates";
+                                    count: root.updates;
+                                }
                             }
                             Divider { }
                             HorizontalLayout {
@@ -139,6 +151,13 @@ export component CleanupDialog inherits Window {
                                 }
                             }
                         }
+                    }
+
+                    // 작업을 잃는 항목까지 한 번에 고를 수 있다. 체크하면 아래 경고가 바로 뜬다.
+                    if root.stage == DialogStage.confirm && root.items.length > 1: CheckBox {
+                        text: "Select all";
+                        checked <=> root.all-selected;
+                        toggled => { root.select-all(self.checked); }
                     }
 
                     // 긴 목록은 보이는 행만 만든다. 작업을 잃는 항목은 Rust가 미선택으로 넘긴다.
@@ -179,11 +198,11 @@ export component CleanupDialog inherits Window {
                     if root.stage == DialogStage.confirm: VerticalLayout {
                         spacing: 8px;
                         Text {
-                            text: "Only checked items are cleaned. Remote branches will not be deleted.";
+                            text: "Only checked items are processed. Remote branches will not be deleted.";
                             wrap: word-wrap;
                         }
                         MutedText {
-                            text: "Items marked \"Loses work\" have uncommitted changes or unmerged commits and are unchecked by default.";
+                            text: "Items marked \"Loses work\" have uncommitted changes, untracked files or unmerged commits and are unchecked by default.";
                             wrap: word-wrap;
                         }
                     }
@@ -211,7 +230,7 @@ export component CleanupDialog inherits Window {
             padding-right: 24px;
             padding-bottom: 16px;
             Text {
-                text: "Warning: " + root.forced + " checked item(s) will permanently lose uncommitted changes or unmerged commits. This cannot be undone.";
+                text: "Warning: " + root.forced + " checked item(s) will permanently lose uncommitted changes, untracked files or unmerged commits. This cannot be undone.";
                 font-weight: 600;
                 wrap: word-wrap;
             }
@@ -230,14 +249,16 @@ export component CleanupDialog inherits Window {
                     clicked => { root.cancel-run(); }
                 }
                 if root.stage == DialogStage.confirm: ActionButton {
-                    text: "Clean " + (root.worktrees + root.branches + root.custom-refs) + " items";
+                    text: root.updates == 0 ? "Clean " + (root.worktrees + root.branches + root.custom-refs) + " items"
+                        : root.worktrees + root.branches + root.custom-refs == 0 ? "Update " + root.updates + " worktrees"
+                        : "Clean " + (root.worktrees + root.branches + root.custom-refs) + " and update " + root.updates;
                     primary: true;
                     // 아무것도 체크하지 않았으면 실행할 것이 없다.
-                    enabled: root.worktrees + root.branches + root.custom-refs > 0;
+                    enabled: root.worktrees + root.branches + root.custom-refs + root.updates > 0;
                     clicked => { root.confirmed(); }
                 }
                 if root.stage == DialogStage.running: ActionButton {
-                    text: "Cleaning…";
+                    text: "Working…";
                     enabled: false;
                 }
                 if root.stage == DialogStage.done: ActionButton {

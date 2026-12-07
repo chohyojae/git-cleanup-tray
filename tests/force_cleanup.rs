@@ -325,6 +325,7 @@ fn pending(scenario: &Scenario) -> PendingCleanup {
         plans: vec![scan(&scenario.work, &[])],
         names: vec![(RepositoryId(1), String::from("작업 저장소"))],
         git_executable: None,
+        updates: Vec::new(),
     }
 }
 

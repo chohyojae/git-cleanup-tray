@@ -84,11 +84,12 @@ pub trait GitRunner: Send + Sync {
     /// [`CleanupError::GitNotFound`], 그 밖의 process 생성 실패는 해당 I/O 오류를 반환한다.
     fn run(&self, repository: &Path, args: &[&OsStr]) -> Result<GitOutput>;
 
-    /// 사용자가 Clean 확인 창에서 직접 고른 대상의 강제 삭제를 실행한다 (PLAN 24장).
+    /// 사용자가 확인 창에서 직접 고른 대상의 강제 명령(강제 삭제, Force Update의 변경 버리기)을 실행한다
+    /// (PLAN 24장).
     ///
-    /// [`GitRunner::run`]과 달리 guard를 거치지 않으므로 [`guard::UserApprovedForce`]가 표현하는 두 형태만
+    /// [`GitRunner::run`]과 달리 guard를 거치지 않으므로 [`guard::UserApprovedForce`]가 표현하는 형태만
     /// 받는다. 기본 구현은 거부한다. 실제 삭제를 맡는 runner만 override하므로, 이 경로를 모르는
-    /// runner를 끼워도 강제 삭제가 나가지 않는다.
+    /// runner를 끼워도 강제 명령이 나가지 않는다.
     ///
     /// # Errors
     ///
@@ -144,7 +145,7 @@ impl GitRunner for ProcessGitRunner {
         self.spawn(repository, args)
     }
 
-    /// 사용자 승인 전용 강제 삭제를 실행한다. 인자는 [`guard::UserApprovedForce`]가 만든 것만 쓴다.
+    /// 사용자 승인 전용 강제 명령을 실행한다. 인자는 [`guard::UserApprovedForce`]가 만든 것만 쓴다.
     fn run_approved(
         &self,
         repository: &Path,

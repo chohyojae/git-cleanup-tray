@@ -5,6 +5,7 @@
 //! 서로 다른 저장소의 작업은 종류와 상관없이 같은 상한 안에서 동시에 실행하고, 같은 저장소에는
 //! 작업 하나만 둔다. 끝난 저장소부터 그 줄만 갱신하므로 다른 저장소의 버튼은 계속 쓸 수 있다.
 
+use super::maintenance::MaintenanceMode;
 use super::state::{SummaryOutcome, TrayStatus};
 use super::tasks::{CleanReport, ScanReport, ScanScope};
 use super::{
@@ -160,7 +161,7 @@ impl App {
                     maintenance::run(
                         &tasks::data_dir()?,
                         ScanScope::Only(id),
-                        false,
+                        MaintenanceMode::Update,
                         cancel,
                         &mut |_| {},
                     )
@@ -169,6 +170,25 @@ impl App {
                     deliver_to_ui(move |app| {
                         app.finish_repository_task(id, |app| {
                             app.finish_maintenance(report, true, ScanScope::Only(id));
+                        });
+                    });
+                },
+            ),
+            RepositoryTask::UpdateReview => jobs::spawn(
+                "repository-update-review",
+                move |cancel| {
+                    maintenance::run(
+                        &tasks::data_dir()?,
+                        ScanScope::Only(id),
+                        MaintenanceMode::Review,
+                        cancel,
+                        &mut |_| {},
+                    )
+                },
+                move |report| {
+                    deliver_to_ui(move |app| {
+                        app.finish_repository_task(id, |app| {
+                            app.finish_update_review(report, ScanScope::Only(id));
                         });
                     });
                 },
@@ -196,6 +216,9 @@ impl App {
             RepositoryTask::Update => {
                 self.finish_maintenance(Some(Err(error)), true, ScanScope::Only(id));
             }
+            RepositoryTask::UpdateReview => {
+                self.finish_update_review(Some(Err(error)), ScanScope::Only(id));
+            }
         }
     }
 
@@ -213,9 +236,10 @@ impl App {
                     problems: Vec::new(),
                     summaries: Vec::new(),
                     cancelled: true,
+                    force_updated: 0,
                     finished_at: tasks::now_secs(),
                 })),
-                RepositoryTask::CleanScan => self.end_cleanup_flow(),
+                RepositoryTask::CleanScan | RepositoryTask::UpdateReview => self.end_cleanup_flow(),
                 RepositoryTask::Scan | RepositoryTask::Details | RepositoryTask::Update => {}
             }
         }

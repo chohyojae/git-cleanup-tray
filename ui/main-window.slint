@@ -36,6 +36,8 @@ export component MainWindow inherits Window {
     callback clean-all-requested();
     // 등록된 remote를 fetch하고 로컬 브랜치를 fast-forward한다.
     callback update-all-requested();
+    // Update & Clean All 버튼. 최신화 → 재검사 → 확인 창.
+    callback update-clean-all-requested();
     callback settings-requested();
     callback cancel-requested();
     // 저장소 줄 요청. 인자는 `repositories` 안의 index다.
@@ -43,6 +45,8 @@ export component MainWindow inherits Window {
     callback clean-requested(int);
     // 저장소 하나를 fetch하고 최신화한다.
     callback update-requested(int);
+    // 저장소 줄의 Update & Clean 버튼.
+    callback update-clean-requested(int);
     callback details-requested(int);
     callback edit-requested(int);
     callback toggle-requested(int);
@@ -100,6 +104,11 @@ export component MainWindow inherits Window {
                 clicked => { root.update-all-requested(); }
             }
             ActionButton {
+                text: "Update & Clean All";
+                enabled: !root.busy;
+                clicked => { root.update-clean-all-requested(); }
+            }
+            ActionButton {
                 text: "Clean All";
                 enabled: !root.busy;
                 primary: true;
@@ -143,6 +152,7 @@ export component MainWindow inherits Window {
                     clean-blocked: root.clean-blocked;
                     scan => { root.scan-requested(index); }
                     update => { root.update-requested(index); }
+                    update-clean => { root.update-clean-requested(index); }
                     clean => { root.clean-requested(index); }
                     details => { root.details-requested(index); }
                     edit => { root.edit-requested(index); }
