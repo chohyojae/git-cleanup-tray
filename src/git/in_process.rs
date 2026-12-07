@@ -82,7 +82,7 @@ impl<R: GitRunner> GitRunner for InProcessGitRunner<R> {
         self.process.run(path, args)
     }
 
-    /// 사용자 승인 전용 강제 삭제도 변경을 맡은 runner에 그대로 넘긴다.
+    /// 사용자 승인 전용 강제 명령도 변경을 맡은 runner에 그대로 넘긴다.
     fn run_approved(
         &self,
         path: &Path,

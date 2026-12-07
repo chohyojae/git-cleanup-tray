@@ -48,8 +48,23 @@ pub fn scan_summary(scanned: usize, totals: &PlanTotals) -> String {
 
 /// Clean 결과를 tray "Last result" 한 줄로 요약한다.
 #[must_use]
-pub fn cleanup_summary(totals: &ResultTotals, cancelled: bool) -> String {
-    let mut text = format!("Removed {}", plural(totals.removed(), "item", "items"));
+pub fn cleanup_summary(totals: &ResultTotals, force_updated: usize, cancelled: bool) -> String {
+    let mut text = if force_updated > 0 && totals.removed() == 0 {
+        format!(
+            "Discarded changes and updated {}",
+            plural(force_updated, "worktree", "worktrees")
+        )
+    } else {
+        format!("Removed {}", plural(totals.removed(), "item", "items"))
+    };
+    if force_updated > 0 && totals.removed() > 0 {
+        push_count(
+            &mut text,
+            force_updated,
+            "worktree updated",
+            "worktrees updated",
+        );
+    }
     if totals.skipped > 0 {
         push_count(&mut text, totals.skipped, "skipped", "skipped");
     }

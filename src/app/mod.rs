@@ -48,6 +48,7 @@ use crate::ui::{
     RepositoryRowData, SettingsWindow,
 };
 use commands::AppCommand;
+use maintenance::MaintenanceMode;
 use registration::{RegistrationQueue, RegistrationReport};
 use state::{RepositoryEntry, RepositorySummary, TrayStatus};
 use tasks::{
@@ -172,6 +173,8 @@ enum RepositoryTask {
     Cleanup,
     /// fetch와 로컬 브랜치 최신화.
     Update,
+    /// Update & Clean의 최신화와 확인 창을 띄우기 전 검사.
+    UpdateReview,
 }
 
 impl RepositoryTask {
@@ -180,10 +183,10 @@ impl RepositoryTask {
         match (self, running) {
             (Self::Scan | Self::Details | Self::CleanScan, true) => "Scanning…",
             (Self::Cleanup, true) => "Cleaning…",
-            (Self::Update, true) => "Updating…",
+            (Self::Update | Self::UpdateReview, true) => "Updating…",
             (Self::Scan, false) => "Queued for scan",
             (Self::Cleanup, false) => "Queued for cleanup",
-            (Self::Update, false) => "Queued for update",
+            (Self::Update | Self::UpdateReview, false) => "Queued for update",
             (Self::Details | Self::CleanScan, false) => "Queued",
         }
     }
@@ -193,7 +196,7 @@ impl RepositoryTask {
         match self {
             Self::Scan | Self::Details | Self::CleanScan => TrayStatus::Scanning,
             Self::Cleanup => TrayStatus::CleaningUp,
-            Self::Update => TrayStatus::Updating,
+            Self::Update | Self::UpdateReview => TrayStatus::Updating,
         }
     }
 }
@@ -339,6 +342,7 @@ fn connect_tray(tray: &AppTray) {
     tray.on_open_requested(|| dispatch(AppCommand::OpenMainWindow));
     tray.on_scan_all_requested(|| dispatch(AppCommand::ScanAll));
     tray.on_update_all_requested(|| dispatch(AppCommand::UpdateAll));
+    tray.on_update_clean_all_requested(|| dispatch(AppCommand::UpdateCleanAll));
     tray.on_clean_all_requested(|| dispatch(AppCommand::CleanAll));
     tray.on_settings_requested(|| dispatch(AppCommand::OpenSettings));
     tray.on_about_requested(|| dispatch(AppCommand::ShowAbout));
@@ -357,10 +361,12 @@ fn dispatch(command: AppCommand) {
             }
         }
         AppCommand::ScanAll => app.start_scan(ScanPurpose::ScanAll),
-        AppCommand::UpdateAll => app.start_maintenance(false),
+        AppCommand::UpdateAll => app.start_maintenance(MaintenanceMode::Update),
         AppCommand::UpdateRepository(id) => {
             app.request_repository_task(id, RepositoryTask::Update);
         }
+        AppCommand::UpdateCleanAll => app.start_update_review(None),
+        AppCommand::UpdateCleanRepository(id) => app.start_update_review(Some(id)),
         AppCommand::CleanAll => app.start_scan(ScanPurpose::CleanAll),
         AppCommand::CancelJob => app.cancel_job(),
         AppCommand::AddRepository => app.pick_repository_folder(),
@@ -979,7 +985,7 @@ impl App {
             .pending
             .borrow()
             .as_ref()
-            .is_none_or(|pending| pending.plans.is_empty());
+            .is_none_or(selection::is_empty);
         if nothing_selected {
             // 버튼이 비활성이라 보통 오지 않는다. 고른 것이 없으면 취소와 같다.
             self.dismiss_cleanup_dialog(true);
@@ -1056,10 +1062,10 @@ impl App {
         }
         self.refresh_rows();
         let totals = report.totals;
-        let summary = text::cleanup_summary(&totals, report.cancelled);
+        let summary = text::cleanup_summary(&totals, report.force_updated, report.cancelled);
         self.set_last_result(&summary);
         if has_dialog {
-            let counts = windows::DialogCounts::from(totals);
+            let counts = windows::DialogCounts::from(totals).with_updates(report.force_updated);
             self.show_cleanup_stage(DialogStage::Done, &summary, &counts, &report.problems);
         }
         // 오류는 Error, 재검증으로 남긴 항목은 사용자가 확인해 볼 수 있도록 Attention required.
@@ -1341,7 +1347,7 @@ impl App {
                 .start(slint::TimerMode::SingleShot, delay, || {
                     with_app(|app| {
                         app.schedule.borrow_mut().fired();
-                        app.start_maintenance(true);
+                        app.start_maintenance(MaintenanceMode::Clean);
                     });
                 });
         }
@@ -1349,10 +1355,11 @@ impl App {
 
     /// enabled 저장소 전체의 수동 최신화(Update All) 또는 미리 동의한 주기 최신화·정리를 하나의
     /// worker에서 실행한다. 저장소 하나의 최신화는 저장소별 queue에서 실행한다.
-    fn start_maintenance(&self, clean: bool) {
+    fn start_maintenance(&self, mode: MaintenanceMode) {
         if self.is_busy() {
             return;
         }
+        let manual = mode != MaintenanceMode::Clean;
         let started = self.start_job(
             "update",
             true,
@@ -1361,16 +1368,143 @@ impl App {
                 maintenance::run(
                     &tasks::data_dir()?,
                     ScanScope::Enabled,
-                    clean,
+                    mode,
                     cancel,
                     &mut progress_to_ui,
                 )
             },
-            move |app, report| app.finish_maintenance(report, !clean, ScanScope::Enabled),
+            move |app, report| app.finish_maintenance(report, manual, ScanScope::Enabled),
         );
         if started {
             self.set_notice("");
         }
+    }
+
+    /// Update & Clean을 시작한다. `id`가 없으면 enabled 저장소 전체, 있으면 그 저장소 하나다.
+    ///
+    /// 최신화 뒤 다시 검사한 계획을 확인 창으로 보여주므로 정리 흐름 하나를 차지한다. 다른 정리 흐름이
+    /// 진행 중이면 시작하지 않고 그 창을 앞으로 가져온다. 전체 대상은 Clean All처럼 다른 작업이 없을
+    /// 때만 시작한다.
+    fn start_update_review(&self, id: Option<RepositoryId>) {
+        if self.cleanup_owner.get().is_some() {
+            log::info!("update and clean ignored: another cleanup is in progress");
+            self.show_existing_cleanup_dialog();
+            return;
+        }
+        if let Some(id) = id {
+            if self.repository_busy(id)
+                || !self.queue_repository_task(id, RepositoryTask::UpdateReview)
+            {
+                log::info!("update and clean ignored: the repository is busy");
+                return;
+            }
+            // worker 생성이 바로 실패해도 정리 흐름이 끝나도록 시작 전에 대상을 정한다.
+            self.cleanup_owner.set(Some(CleanupOwner::Repository(id)));
+            self.set_notice("");
+            self.start_ready_repository_jobs();
+            return;
+        }
+        if self.is_busy() {
+            log::info!("update and clean ignored: another job is running");
+            return;
+        }
+        let started = self.start_job(
+            "update-review",
+            true,
+            TrayStatus::Updating,
+            move |cancel| {
+                maintenance::run(
+                    &tasks::data_dir()?,
+                    ScanScope::Enabled,
+                    MaintenanceMode::Review,
+                    cancel,
+                    &mut progress_to_ui,
+                )
+            },
+            move |app, report| app.finish_update_review(report, ScanScope::Enabled),
+        );
+        if started {
+            self.cleanup_owner.set(Some(CleanupOwner::All));
+            self.set_notice("");
+            self.refresh_busy();
+        }
+    }
+
+    /// Update & Clean의 최신화·재검사 결과를 받아 확인 창을 띄운다.
+    ///
+    /// 고를 것이 없으면 결과 단계로 바로 보여주고 정리 흐름을 끝낸다. 실패하면 흐름을 끝내고 tray에
+    /// 오류를 남긴다.
+    pub(super) fn finish_update_review(
+        &self,
+        report: Option<CleanupResult<maintenance::MaintenanceReport>>,
+        scope: ScanScope,
+    ) {
+        let report = match report {
+            Some(Ok(report)) => report,
+            Some(Err(error)) => {
+                self.set_last_result(&format!("Update failed: {error}"));
+                self.set_notice(&format!("Update failed: {error}"));
+                self.end_cleanup_flow();
+                self.set_status(TrayStatus::Error);
+                return;
+            }
+            None => {
+                self.set_last_result("Update stopped by an internal error");
+                self.end_cleanup_flow();
+                self.set_status(TrayStatus::Error);
+                return;
+            }
+        };
+        let summary = self.apply_update_report(&report, scope);
+        let status = if report.review_totals.errors > 0 {
+            TrayStatus::Error
+        } else {
+            TrayStatus::Idle
+        };
+        let counts = windows::DialogCounts::from(report.review_totals);
+        let pending = report.review.filter(|_| !report.cancelled);
+        let selectable = pending.as_ref().map_or(0, selection::selectable_count);
+        if selectable == 0 {
+            self.show_cleanup_stage(DialogStage::Done, &summary, &counts, &report.problems);
+            self.end_cleanup_flow();
+            self.set_status(status);
+            return;
+        }
+        *self.pending.borrow_mut() = pending;
+        self.show_cleanup_selection(
+            "Select items to clean up and update",
+            &counts,
+            &report.problems,
+        );
+        self.set_status(status);
+    }
+
+    /// 최신화 결과를 저장소 줄 요약에 반영하고 tray 문구를 만든다.
+    ///
+    /// 화면 목록은 전체 최신화 결과로만 맞춘다. 저장소 하나의 최신화는 다른 저장소의 목록 변경과
+    /// 겹칠 수 있기 때문이다 ([`App::finish_scan`]과 같은 이유).
+    fn apply_update_report(
+        &self,
+        report: &maintenance::MaintenanceReport,
+        scope: ScanScope,
+    ) -> String {
+        if scope == ScanScope::Enabled {
+            self.replace_repositories(report.repositories.clone());
+        }
+        for (id, outcome) in &report.summaries {
+            self.update_summary(*id, |summary| summary.outcome = outcome.clone());
+        }
+        self.refresh_rows();
+        let mut summary = format!(
+            "Updated {} branches · {} skipped · {} errors",
+            report.updated, report.skipped, report.errors
+        );
+        if report.cancelled {
+            summary.push_str(" (cancelled)");
+        }
+        self.set_last_result(&summary);
+        self.set_notice(&summary);
+        summary
     }
 
     /// 최신화 결과와 주기 정리 결과를 목록·tray에 반영한다. 자동 실행은 창을 만들지 않는다.
@@ -1397,6 +1531,12 @@ impl App {
                 return;
             }
         };
+        // 변경 때문에 갱신하지 못한 worktree는 확인 창에서 골라 Force Update할 수 있다. 다른 정리 흐름이
+        // 확인 창을 쓰고 있으면 상세 화면의 건너뛴 목록으로만 알린다.
+        if show_detail && report.review.is_some() && self.cleanup_owner.get().is_none() {
+            self.offer_force_update(report, scope);
+            return;
+        }
         if scope == ScanScope::Enabled {
             self.replace_repositories(report.repositories);
         }
@@ -1414,7 +1554,11 @@ impl App {
             errors += cleanup.totals.errors;
             skipped += cleanup.totals.skipped;
             summary.push_str(" · ");
-            summary.push_str(&text::cleanup_summary(&cleanup.totals, cleanup.cancelled));
+            summary.push_str(&text::cleanup_summary(
+                &cleanup.totals,
+                cleanup.force_updated,
+                cleanup.cancelled,
+            ));
             for (id, outcome) in cleanup.summaries {
                 self.update_summary(id, |entry| {
                     entry.outcome = outcome;
@@ -1458,6 +1602,30 @@ impl App {
         } else {
             TrayStatus::Idle
         });
+    }
+
+    /// Update로 갱신하지 못한 dirty worktree를 확인 창에 보여준다. 체크한 것만 변경을 버리고 갱신한다.
+    ///
+    /// 확인 창이 하나뿐이라 정리 흐름 하나를 차지한다. 전체 최신화면 Clean All처럼, 저장소 하나면 그
+    /// 저장소의 Clean처럼 다룬다.
+    fn offer_force_update(&self, report: maintenance::MaintenanceReport, scope: ScanScope) {
+        let summary = self.apply_update_report(&report, scope);
+        let owner = match scope {
+            ScanScope::Enabled => CleanupOwner::All,
+            ScanScope::Only(id) => CleanupOwner::Repository(id),
+        };
+        self.cleanup_owner.set(Some(owner));
+        // 전체 작업은 끝나면서 주기 timer를 재개했을 수 있다. 확인을 기다리는 동안에는 멈춘다.
+        self.pause_maintenance();
+        *self.pending.borrow_mut() = report.review;
+        let counts = windows::DialogCounts::from(report.review_totals);
+        self.show_cleanup_selection(
+            &format!("{summary}. Select worktrees to discard changes and update"),
+            &counts,
+            &report.problems,
+        );
+        self.refresh_busy();
+        self.set_status(TrayStatus::AttentionRequired);
     }
 
     /// 저장소별 작업 상태를 포함한 화면 행을 만든다.

@@ -23,6 +23,8 @@ export component RepositoryRow inherits Rectangle {
     callback clean();
     // 이 저장소를 fetch하고 최신화한다.
     callback update();
+    // 이 저장소를 최신화한 뒤 다시 검사해 확인 창을 띄운다.
+    callback update-clean();
     callback details();
     callback edit();
     callback toggle-enabled();
@@ -96,6 +98,12 @@ export component RepositoryRow inherits Rectangle {
                 text: "Update";
                 enabled: !root.locked && !root.data.busy;
                 clicked => { root.update(); }
+            }
+            ActionButton {
+                text: "Update & Clean";
+                // 확인 창을 쓰므로 Clean과 같은 조건에서 막는다.
+                enabled: !root.locked && !root.data.busy && !root.clean-blocked;
+                clicked => { root.update-clean(); }
             }
             ActionButton {
                 text: "Details";

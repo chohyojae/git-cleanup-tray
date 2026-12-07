@@ -22,6 +22,8 @@ export component AppTray inherits SystemTrayIcon {
     callback clean-all-requested();
     // 등록된 remote를 fetch하고 로컬 브랜치를 fast-forward한다.
     callback update-all-requested();
+    // enabled 저장소 전체를 최신화한 뒤 다시 검사해 확인 창을 띄운다.
+    callback update-clean-all-requested();
     callback settings-requested();
     callback about-requested();
     callback quit-requested();
@@ -54,6 +56,11 @@ export component AppTray inherits SystemTrayIcon {
             title: "Fetch & Update All";
             enabled: !root.busy;
             activated => { root.update-all-requested(); }
+        }
+        MenuItem {
+            title: "Update & Clean All";
+            enabled: !root.busy;
+            activated => { root.update-clean-all-requested(); }
         }
         MenuSeparator {}
         MenuItem {

@@ -426,6 +426,30 @@ dirty worktree와 merge되지 않은 branch는 기본 정리 대상이 아니다
 - 두 강제 명령은 `git::guard::UserApprovedForce`가 만든 고정 형태로만, `GitRunner::run_approved`로만 나간다.
   인자 목록을 받는 일반 경로(`GitRunner::run`)의 guard는 그대로 두 명령을 차단한다.
 
+### 8.6 사용자가 직접 고른 Force Update (2026-12-07 추가)
+
+최신화(15장 주기 최신화·정리)는 커밋하지 않은 변경이나 untracked 파일이 있는 worktree를 건너뛴다.
+수동 `Update`, `Update All`, `Update & Clean`은 이렇게 건너뛴 worktree를 확인 창에 체크하지 않은 상태로
+보여주고, 사용자가 항목을 직접 체크했을 때만 변경을 버리고 갱신한다 (2026-12-07 사용자 결정).
+
+| 버리는 것 | 남기는 것 | 명령 |
+|---|---|---|
+| 추적 파일 변경, staged 변경 | branch와 commit | `git reset --hard --quiet --no-recurse-submodules HEAD` |
+| ignore되지 않은 untracked 파일과 폴더 | ignored 파일(빌드 산출물 등), 중첩된 Git 저장소 | `git clean --force -d --quiet` |
+
+- 버린 뒤에는 일반 최신화와 같은 `merge --ff-only --no-autostash --no-overwrite-ignore`로 갱신한다.
+  push하지 않은 로컬 commit은 버리지 않는다. 로컬 commit 때문에 fast-forward할 수 없는 branch는 후보로
+  보여주지 않는다.
+- main worktree도 대상이다. 확인 창 문구에 main worktree라고 적는다.
+- 후보로 보여주지 않는 것: lock된 worktree, 경로가 사라진 worktree, 진행 중인 merge·rebase·cherry-pick·
+  revert·bisect가 있는 worktree, upstream이 없는 branch.
+- 실행 직전에 branch commit, worktree 연결, worktree의 `HEAD`, lock, 진행 중인 Git 작업을 다시 확인한다.
+  확인한 것과 다르면 아무것도 버리지 않고 건너뛴다.
+- submodule 안의 변경은 버리지 않는다. 남은 변경 때문에 갱신하지 못하면 건너뛴 이유로 알린다.
+- 확인 창을 거치지 않는 경로(주기 실행)에서는 절대 실행하지 않는다.
+- 두 명령은 8.5와 같이 `UserApprovedForce`의 고정 형태로만, `GitRunner::run_approved`로만 나간다.
+  일반 경로의 guard는 `reset`과 `clean`을 계속 통째로 막는다.
+
 ---
 
 ## 9. 검사와 실행 분리
@@ -566,13 +590,14 @@ Enabled repository 전체를 저장소별로 동시에 검사한다. CPU 수에 
 
 ### 저장소 줄 작업 (2026-12-04 변경)
 
-저장소 줄의 Scan, Details, Clean, Update는 위 대기 목록을 같이 쓴다. 한 저장소에는 종류와
+저장소 줄의 Scan, Details, Clean, Update, Update & Clean은 위 대기 목록을 같이 쓴다. 한 저장소에는 종류와
 상관없이 작업 하나만 두고, 서로 다른 저장소의 작업은 같은 상한 안에서 동시에 실행한다.
 그래서 한 저장소를 최신화하는 동안 다른 저장소의 버튼은 그대로 쓸 수 있다. 작업 중인
 줄만 버튼을 막고 상태 칸에 지금 하는 일(Scanning…, Updating…, Cleaning…, Queued,
 Waiting for confirmation, Saving…)을 보여준다.
 
-- 확인 창이 하나뿐이라 Clean 흐름(검사 → 확인 → 실행)은 한 번에 하나만 진행한다. 그동안 다른
+- 확인 창이 하나뿐이라 Clean 흐름(검사 → 확인 → 실행)은 한 번에 하나만 진행한다. Update & Clean과
+  Force Update 확인(8.6)도 같은 흐름으로 친다. 그동안 다른
   저장소의 Clean만 막는다. 확인 창의 Cancel은 그 정리만, 메인 창의 Cancel은 모든 줄 작업을 멈춘다.
 - 저장소 목록 변경(Edit, Enable/Disable, Remove, 일괄 등록)과 설정 저장은 같은 파일을 겹쳐 쓰지
   않도록 하나씩 실행한다. 바꾸는 저장소에 다른 작업이 있으면 저장하지 않는다.
@@ -607,6 +632,19 @@ Repository C    2 removable, 1 skipped
 끝나기를 기다린다. 측정(2026-11-20, macOS, 임시 저장소 8개 × merge된 branch 40개, 3회):
 순차 5.3~5.7초, 4개 동시 1.6초.
 
+### Update & Clean (2026-12-07 추가)
+
+최신화와 정리를 한 번에 한다. 메인 창의 `Update & Clean All`, tray 메뉴, 저장소 줄의 `Update & Clean`에서 시작한다.
+
+1. 최신화 (주기 최신화와 같은 단계, 저장소별 동시 실행)
+2. 오류 없이 최신화한 저장소만 다시 Scan
+3. 확인 창: 정리 항목과 변경 때문에 갱신하지 못한 worktree(8.6)를 함께 보여준다
+4. 체크한 Force Update를 먼저 실행한 뒤 체크한 정리 항목을 실행
+5. 결과 표시
+
+Clean All 확인 설정과 상관없이 항상 확인 창을 띄운다. 고를 것이 없으면 결과만 보여준다.
+수동 `Update`/`Update All`도 갱신하지 못한 dirty worktree가 있으면 같은 확인 창으로 Force Update 후보를 보여준다.
+
 ---
 
 ## 13. Cleanup 확인 Dialog
@@ -615,6 +653,8 @@ Repository C    2 removable, 1 skipped
 
 - 안전한 항목(clean worktree, merge된 branch, merge된 custom ref)은 체크한 상태로 시작한다.
 - 지우면 작업을 잃는 항목(8.5)은 `Loses work` 표시와 잃는 내용을 적은 문구를 붙이고 체크하지 않은 상태로 시작한다.
+- Force Update 후보(8.6)는 정리 항목 뒤에 같은 방식으로 체크하지 않은 상태로 보여준다.
+- 항목이 둘 이상이면 `Select all` 체크박스로 위험 항목까지 한 번에 고르거나 풀 수 있다 (2026-12-07 추가).
 - 그런 항목을 하나라도 체크하면 되돌릴 수 없다는 경고를 보여준다.
 - 안전한 항목이 없어도 고를 수 있는 항목이 있으면 확인 창을 띄운다. 아무것도 체크하지 않으면 실행 버튼을 누를 수 없다.
 
@@ -631,8 +671,8 @@ Skipped             1
 그리고 다음 문구를 명확히 표시한다.
 
 ```text
-Only checked items are cleaned. Remote branches will not be deleted.
-Items marked "Loses work" have uncommitted changes or unmerged commits and are unchecked by default.
+Only checked items are processed. Remote branches will not be deleted.
+Items marked "Loses work" have uncommitted changes, untracked files or unmerged commits and are unchecked by default.
 ```
 
 Primary action은 의미가 명확하도록:
@@ -724,7 +764,7 @@ Disable remote branch deletion
 ```
 
 이 세 정책은 configurable option이 아니라 application invariant로 둔다. 앞의 두 가지를 끄는 설정은 없으며,
-예외는 사용자가 확인 창에서 항목별로 직접 고르는 경우(8.5)뿐이다.
+예외는 사용자가 확인 창에서 항목별로 직접 고르는 경우(8.5, 8.6)뿐이다.
 
 ---
 
@@ -734,7 +774,7 @@ Disable remote branch deletion
 - `Update All`과 주기 실행은 최신화 → Scan → Clean 단계를 순서대로 진행하고, 각 단계 안에서 서로 다른 저장소를 Scan과 같은 한도(2~4개)로 동시에 처리한다 (2026-11-20 변경). 측정(macOS, 로컬 경로 remote의 임시 저장소 8개, 3회): 최신화 순차 1.0~1.1초, 4개 동시 0.32~0.35초. 실제 네트워크 remote에서는 측정하지 않았다.
 - fetch는 명시한 `refs/remotes/<remote>/*`만 갱신하며 prune/tag 갱신을 하지 않는다.
 - checkout되지 않은 branch는 강제 갱신 없는 로컬 fetch를 사용한다. clean main/linked worktree는 `merge --ff-only --no-autostash --no-overwrite-ignore`로 갱신한다.
-- dirty/locked worktree, 진행 중인 rebase/merge, 로컬 커밋이 앞서거나 갈라진 branch는 보존한다. branch·HEAD를 실행 직전에 다시 확인한다.
+- dirty/locked worktree, 진행 중인 rebase/merge, 로컬 커밋이 앞서거나 갈라진 branch는 보존한다. branch·HEAD를 실행 직전에 다시 확인한다. 수동 최신화에서 건너뛴 dirty worktree는 확인 창에서 직접 고른 것만 변경을 버리고 갱신한다 (8.6). 주기 실행은 이 후보를 만들지 않는다.
 - Settings에서 자동 실행과 간격을 설정한다. `config.json`의 `maintenance_interval_minutes`는 `null`(기본 OFF) 또는 1~10080 사이 정수(분)다. 이전 설정 파일은 OFF로 읽는다.
 - 켜면 앱이 실행 중인 동안 enabled 저장소에 최신화 → 새 Scan → 기존 executor로 Clean을 수행한다. 이 설정은 확인 창 없이 반복 정리하는 데 대한 사전 동의이며, 수동 Clean 확인 설정은 그대로 적용한다.
 - 시작 직후에는 실행하지 않고 설정 간격을 기다린다. 다른 worker/폴더 선택/Clean 확인 대기 중에는 timer를 정지하고 남은 시간을 보관했다가 재개한다. 주기 작업이 끝나면 다음 간격을 처음부터 기다린다. 앱을 다시 시작하면 전체 간격으로 시작하며 누락된 회차를 몰아서 실행하지 않는다.
@@ -1027,16 +1067,18 @@ remote URL을 로그에 남겨야 한다면 credential을 마스킹한다.
 ### 절대 수행하지 않음
 
 ```text
-git reset --hard
-git clean -fd
 git push --delete
+git stash
+git clean -x, git clean -ff
 ```
 
-### 사용자가 확인 창에서 직접 고른 대상에만 수행 (8.5)
+### 사용자가 확인 창에서 직접 고른 대상에만 수행 (8.5, 8.6)
 
 ```text
 git branch -D
 git worktree remove --force
+git reset --hard HEAD          (Force Update 대상 worktree)
+git clean --force -d           (Force Update 대상 worktree)
 ```
 
 자동 실행 경로(주기 정리, 확인을 끈 Clean All)와 사용자가 체크하지 않은 대상에는 절대 수행하지 않는다.
@@ -1147,7 +1189,8 @@ clean -fd
 ```
 
 `branch -D`와 `worktree remove --force`는 사용자가 고른 대상이 있을 때 승인 전용 경로로만, 고른 대상에
-대해서만 나가는지도 함께 검사한다 (8.5).
+대해서만 나가는지도 함께 검사한다 (8.5). Force Update의 `reset --hard`와 `clean -d`도 같은 방식으로
+검사한다 (8.6, `tests/force_update.rs`).
 
 ---
 
@@ -1372,8 +1415,8 @@ Claude Code가 이 문서를 기반으로 구현할 때 다음 규칙을 따른�
 4. UI에서 직접 Git process를 실행하지 않는다.
 5. CleanupPlan과 CleanupExecutor를 분리한다.
 6. 모든 destructive operation 직전에 최신 Git 상태를 재검증한다.
-7. dirty 또는 locked worktree를 자동 변경하지 않는다.
-8. force deletion은 사용자가 확인 창에서 항목별로 직접 고른 경우(8.5)에만 수행한다. 그 밖의 force 기능은 만들지 않는다.
+7. dirty 또는 locked worktree를 자동 변경하지 않는다. dirty worktree는 사용자가 확인 창에서 고른 것만 바꾼다(8.5, 8.6).
+8. force deletion과 Force Update는 사용자가 확인 창에서 항목별로 직접 고른 경우(8.5, 8.6)에만 수행한다. 그 밖의 force 기능은 만들지 않는다.
 9. remote branch deletion 기능을 만들지 않는다.
 10. `refs/remotes/*`를 cleanup namespace로 취급하지 않는다.
 11. `refs/remote/*`와 `refs/remotes/*`를 코드와 test에서 명확하게 구분한다.
@@ -1403,7 +1446,7 @@ Electron        사용하지 않음
 Base Branch     remote default branch 자동 판별
 Custom Ref      refs/remote/*
 Remote Branch   삭제하지 않음
-Dirty Worktree  자동으로는 삭제하지 않음. 확인 창에서 직접 고른 것만 삭제 (8.5)
+Dirty Worktree  자동으로는 삭제·변경하지 않음. 확인 창에서 직접 고른 것만 삭제(8.5)하거나 변경을 버리고 갱신(8.6)
 License         GPL-3.0-only
 ```
 

@@ -40,6 +40,15 @@ pub(super) struct DialogCounts {
     skipped: usize,
     /// 오류 수.
     errors: usize,
+    /// 변경을 버리고 갱신한 worktree 수. 결과 단계에서만 쓴다.
+    updates: usize,
+}
+
+impl DialogCounts {
+    /// 결과 단계에 Force Update 수를 더한다.
+    pub(super) fn with_updates(self, updates: usize) -> Self {
+        Self { updates, ..self }
+    }
 }
 
 impl From<PlanTotals> for DialogCounts {
@@ -52,6 +61,7 @@ impl From<PlanTotals> for DialogCounts {
             custom_refs: totals.custom_refs,
             skipped: totals.skipped,
             errors: totals.errors,
+            updates: 0,
         }
     }
 }
@@ -66,6 +76,7 @@ impl From<ResultTotals> for DialogCounts {
             custom_refs: totals.custom_refs,
             skipped: totals.skipped,
             errors: totals.errors,
+            updates: 0,
         }
     }
 }
@@ -152,6 +163,9 @@ impl App {
         // 체크박스 목록은 확인 단계에서 [`App::show_cleanup_selection`]이 채운다.
         dialog.set_items(ModelRc::default());
         dialog.set_forced(0);
+        dialog.set_all_selected(false);
+        dialog.set_updates(to_slint_int(counts.updates));
+        dialog.set_has_updates(counts.updates > 0);
         dialog.set_repositories(to_slint_int(counts.repositories));
         dialog.set_worktrees(to_slint_int(counts.worktrees));
         dialog.set_branches(to_slint_int(counts.branches));
@@ -175,10 +189,11 @@ impl App {
         counts: &DialogCounts,
         problems: &[String],
     ) {
-        let (items, selectable_dirty) = match self.pending.borrow().as_ref() {
+        let (items, selectable_dirty, has_updates) = match self.pending.borrow().as_ref() {
             Some(pending) => (
                 selection::items(pending),
                 selection::selectable_dirty_count(pending),
+                !pending.updates.is_empty(),
             ),
             None => return,
         };
@@ -205,7 +220,30 @@ impl App {
                 checked: item.checked,
             })
             .collect();
+        dialog.set_has_updates(has_updates);
         dialog.set_items(ModelRc::new(VecModel::from(rows)));
+        self.refresh_cleanup_selection();
+    }
+
+    /// "Select all" 체크박스로 모든 줄의 체크 상태를 바꾸고 숫자를 다시 계산한다.
+    fn select_all_cleanup_items(&self, checked: bool) {
+        let Some(dialog) = self
+            .cleanup_dialog
+            .borrow()
+            .as_ref()
+            .map(CleanupDialog::clone_strong)
+        else {
+            return;
+        };
+        let items = dialog.get_items();
+        for row in 0..items.row_count() {
+            if let Some(mut item) = items.row_data(row)
+                && item.checked != checked
+            {
+                item.checked = checked;
+                items.set_row_data(row, item);
+            }
+        }
         self.refresh_cleanup_selection();
     }
 
@@ -233,7 +271,9 @@ impl App {
             dialog.set_worktrees(to_slint_int(counts.worktrees));
             dialog.set_branches(to_slint_int(counts.branches));
             dialog.set_custom_refs(to_slint_int(counts.custom_refs));
+            dialog.set_updates(to_slint_int(counts.updates));
             dialog.set_forced(to_slint_int(counts.forced));
+            dialog.set_all_selected(!checked.is_empty() && checked.iter().all(|flag| *flag));
         }
     }
 
@@ -245,6 +285,7 @@ impl App {
         let dialog = CleanupDialog::new()?;
         dialog.on_confirmed(|| with_app(App::confirm_cleanup));
         dialog.on_selection_changed(|| with_app(App::refresh_cleanup_selection));
+        dialog.on_select_all(|checked| with_app(|app| app.select_all_cleanup_items(checked)));
         dialog.on_dismissed(|| with_app(|app| app.dismiss_cleanup_dialog(true)));
         // 확인 창의 Cancel은 이 정리만 멈춘다. 다른 저장소의 작업은 메인 창 Cancel로 멈춘다.
         dialog.on_cancel_run(|| with_app(App::cancel_cleanup));
@@ -517,6 +558,10 @@ fn connect_main_window(window: &MainWindow) {
     window.on_scan_all_requested(|| dispatch(AppCommand::ScanAll));
     window.on_update_all_requested(|| dispatch(AppCommand::UpdateAll));
     window.on_update_requested(|index| dispatch_row(index, AppCommand::UpdateRepository));
+    window.on_update_clean_all_requested(|| dispatch(AppCommand::UpdateCleanAll));
+    window.on_update_clean_requested(|index| {
+        dispatch_row(index, AppCommand::UpdateCleanRepository);
+    });
     window.on_clean_all_requested(|| dispatch(AppCommand::CleanAll));
     window.on_settings_requested(|| dispatch(AppCommand::OpenSettings));
     window.on_cancel_requested(|| dispatch(AppCommand::CancelJob));

@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Sandbox, path_str};
-use git_cleanup_tray::app::maintenance;
+use git_cleanup_tray::app::maintenance::{self, MaintenanceMode};
 use git_cleanup_tray::app::tasks::ScanScope;
 use git_cleanup_tray::git::repository::RepositoryId;
 use git_cleanup_tray::jobs::cancellation::CancellationToken;
@@ -55,9 +55,15 @@ fn refreshes_before_cleaning_and_records_history() {
     repository_store::save(&dir, &[config(&work, 1, true)]).expect("save repos");
     let cancel = CancellationToken::new();
     let mut progress = Vec::new();
-    let report = maintenance::run(&dir, ScanScope::Enabled, true, &cancel, &mut |text| {
-        progress.push(text);
-    })
+    let report = maintenance::run(
+        &dir,
+        ScanScope::Enabled,
+        MaintenanceMode::Clean,
+        &cancel,
+        &mut |text| {
+            progress.push(text);
+        },
+    )
     .expect("run");
     assert_eq!(report.errors, 0, "{:?}", report.problems);
     assert_eq!(report.updated, 1);
@@ -103,7 +109,7 @@ fn isolates_fetch_failures_and_disabled_repositories() {
     let report = maintenance::run(
         &dir,
         ScanScope::Enabled,
-        true,
+        MaintenanceMode::Clean,
         &CancellationToken::new(),
         &mut |_| {},
     )
@@ -144,7 +150,7 @@ fn updates_and_cleans_several_repositories_in_registration_order() {
     let report = maintenance::run(
         &dir,
         ScanScope::Enabled,
-        true,
+        MaintenanceMode::Clean,
         &CancellationToken::new(),
         &mut |text| progress.push(text),
     )
@@ -193,7 +199,7 @@ fn manual_update_does_not_clean_and_honors_scope() {
     let report = maintenance::run(
         &dir,
         ScanScope::Only(RepositoryId(1)),
-        false,
+        MaintenanceMode::Update,
         &CancellationToken::new(),
         &mut |_| {},
     )
@@ -217,7 +223,7 @@ fn invalid_settings_and_cancellation_prevent_cleanup() {
         maintenance::run(
             &dir,
             ScanScope::Enabled,
-            true,
+            MaintenanceMode::Clean,
             &CancellationToken::new(),
             &mut |_| panic!("no Git work")
         )
@@ -225,9 +231,15 @@ fn invalid_settings_and_cancellation_prevent_cleanup() {
     );
     settings_store::save(&dir, &AppSettings::default()).expect("restore");
     let cancel = CancellationToken::new();
-    let report = maintenance::run(&dir, ScanScope::Enabled, true, &cancel, &mut |_| {
-        cancel.cancel();
-    })
+    let report = maintenance::run(
+        &dir,
+        ScanScope::Enabled,
+        MaintenanceMode::Clean,
+        &cancel,
+        &mut |_| {
+            cancel.cancel();
+        },
+    )
     .expect("run");
     assert!(report.cancelled);
     assert!(report.cleanup.is_none());
