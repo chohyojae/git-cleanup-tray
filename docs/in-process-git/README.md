@@ -18,7 +18,7 @@ macOS 64GiB 장비에서는 작업 후 footprint가 57~68MiB 남았고, 진단�
 
 개별 Scan과 Scan All은 같은 대기 목록과 동시 실행 상한을 사용합니다. CPU 수를 기준으로 기본 2~4개 저장소까지 실행하며, 먼저 끝난 저장소부터 결과를 갱신합니다. 같은 저장소의 중복 요청은 받지 않습니다. 취소하면 대기 요청은 버리고 실행 중인 검사를 회수합니다. 작업이 없을 때 남는 스레드나 polling은 없습니다.
 
-Git 경로 설정이 Auto이면 로컬 조회에 `gix 0.90.0`을 사용합니다. Custom Git을 지정한 경우 설치별 설정을 보존하도록 조회도 지정한 Git으로 처리합니다. 조회 방식 선택은 [app/tasks.rs](../../src/app/tasks.rs), 작업 관리는 [app/scans.rs](../../src/app/scans.rs)와 [jobs/queue.rs](../../src/jobs/queue.rs)에 있습니다.
+Git 경로 설정이 Auto이면 로컬 조회에 `gix 0.90.0`을 사용합니다. Custom Git을 지정한 경우 설치별 설정을 보존하도록 조회도 지정한 Git으로 처리합니다. 조회 방식 선택은 [app/tasks.rs](../../src/app/tasks.rs), 작업 관리는 [app/repository_jobs.rs](../../src/app/repository_jobs.rs)와 [jobs/queue.rs](../../src/jobs/queue.rs)에 있습니다.
 
 | 작업 | 구현 |
 |---|---|
