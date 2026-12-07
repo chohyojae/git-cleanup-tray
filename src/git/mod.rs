@@ -8,6 +8,7 @@
 
 pub mod default_branch;
 pub mod guard;
+pub mod http;
 pub mod in_process;
 pub mod object;
 pub mod read;

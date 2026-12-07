@@ -43,3 +43,5 @@ reftable, sparse checkout/index, fsmonitor, partial clone, 기존 grafts, 축약
 기존 추천 A안인 **조회는 gix, 삭제·네트워크는 Git 명령**을 구현했습니다. [라이브러리 비교](alternatives.md)에는 선택 이유와 `git2` 대안, [전환 계획](migration-plan.md)에는 구현 범위와 후속 검증을 정리했습니다. [Windows 측정 절차와 추가 계획](windows-benchmark.md)에서 같은 예제를 재현할 수 있습니다.
 
 강제 삭제, 원격 브랜치 삭제, 자동 stash, 워크트리 폴더 직접 삭제, `.git` 파일 직접 수정은 계속 금지합니다. 기준 브랜치를 추측하거나 삭제 직전 재검사를 생략하지 않습니다. 허용 범위는 `PLAN.md` 18장·부록 A.12와 `AGENTS.md`에 반영했습니다. 라이브러리 삭제 API를 사용하는 C안은 구현하지 않았습니다.
+
+fetch를 gix로 바꾸는 [프로토타입과 측정](fetch-prototype-2026-12-07.md)을 2026-12-07에 추가했습니다. 앱의 최신화는 아직 Git 명령을 씁니다.
